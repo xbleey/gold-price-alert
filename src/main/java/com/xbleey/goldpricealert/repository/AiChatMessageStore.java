@@ -12,4 +12,8 @@ public interface AiChatMessageStore {
     List<AiChatMessage> findRecentBySessionIdDesc(String sessionId, int limit);
 
     Page<AiChatMessage> findBySessionId(String sessionId, long pageNum, long pageSize);
+
+    default int deleteBySessionId(String sessionId) {
+        return 0;
+    }
 }

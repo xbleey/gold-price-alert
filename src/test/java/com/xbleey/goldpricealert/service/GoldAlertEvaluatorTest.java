@@ -60,6 +60,27 @@ class GoldAlertEvaluatorTest {
     }
 
     @Test
+    void ignoresStaleBaselineAcrossWeekendOrOutageGap() {
+        Instant now = Instant.parse("2026-01-05T00:00:00Z");
+        Clock clock = Clock.fixed(now, ZoneOffset.UTC);
+        GoldPriceHistory history = new GoldPriceHistory(new InMemoryGoldPriceSnapshotStore());
+        GoldAlertEvaluator evaluator = new GoldAlertEvaluator(
+                history,
+                clock,
+                GoldAlertNotifier.noop(),
+                configStore(),
+                GoldAlertHistoryStore.noop()
+        );
+
+        // Friday close snapshot 50 hours earlier should NOT trigger a 1m/60m volatility alert
+        history.add(snapshot(now.minus(Duration.ofHours(50)), "3000.00"));
+
+        GoldPriceSnapshot latest = snapshot(now, "3100.00");
+
+        assertThat(evaluator.evaluate(latest)).isFalse();
+    }
+
+    @Test
     void prefersHigherLevelWhenAbsChangeTies() {
         Instant now = Instant.parse("2026-01-05T12:00:00Z");
         Clock clock = Clock.fixed(now, ZoneOffset.UTC);
@@ -86,7 +107,7 @@ class GoldAlertEvaluatorTest {
     }
 
     @Test
-    void persistsInfoLevelAlertHistoryForP1() {
+    void persistsInfoLevelAlertHistoryWithWindowMinutesAndCreatedAt() {
         Instant now = Instant.parse("2026-01-05T12:00:00Z");
         Clock clock = Clock.fixed(now, ZoneOffset.UTC);
         GoldPriceHistory history = new GoldPriceHistory(new InMemoryGoldPriceSnapshotStore());
@@ -109,12 +130,14 @@ class GoldAlertEvaluatorTest {
         assertThat(evaluator.evaluate(latest)).isTrue();
         assertThat(persisted.get()).isNotNull();
         assertThat(persisted.get().getAlertLevel()).isEqualTo("P1");
+        assertThat(persisted.get().getWindowMinutes()).isEqualTo(1);
         assertThat(persisted.get().getThresholdPercent()).isEqualByComparingTo("0.10");
         assertThat(persisted.get().getChangePercent()).isEqualByComparingTo("0.11");
         assertThat(persisted.get().getBaselinePrice()).isEqualByComparingTo("100.00");
         assertThat(persisted.get().getLatestPrice()).isEqualByComparingTo("100.11");
         assertThat(persisted.get().getAlertTimeUtc()).isEqualTo(now);
         assertThat(persisted.get().getAlertTimeBeijing()).isNotNull();
+        assertThat(persisted.get().getCreatedAt()).isEqualTo(now);
     }
 
     private static GoldPriceSnapshot snapshot(Instant time, String price) {

@@ -22,10 +22,11 @@ import static org.mockito.Mockito.when;
 class GoldAlertEmailServiceApiTemplateTest {
 
     @Test
-    void notifyApiErrorBuildsExpectedTemplate() throws Exception {
+    void notifyApiErrorBuildsExpectedTemplateForOngoingAndFirstFailure() throws Exception {
         JavaMailSender mailSender = mock(JavaMailSender.class);
-        MimeMessage mimeMessage = new MimeMessage(Session.getInstance(new Properties()));
-        when(mailSender.createMimeMessage()).thenReturn(mimeMessage);
+        MimeMessage ongoingMime = new MimeMessage(Session.getInstance(new Properties()));
+        MimeMessage firstMime = new MimeMessage(Session.getInstance(new Properties()));
+        when(mailSender.createMimeMessage()).thenReturn(ongoingMime, firstMime);
 
         GoldAlertMailProperties properties = new GoldAlertMailProperties();
         properties.setSender("sender@example.com");
@@ -34,23 +35,33 @@ class GoldAlertEmailServiceApiTemplateTest {
         Clock clock = Clock.fixed(Instant.parse("2026-01-05T12:00:00Z"), ZoneOffset.UTC);
         GoldAlertEmailService service = new GoldAlertEmailService(mailSender, properties, clock, recipientService);
 
-        GoldApiErrorMessage message = new GoldApiErrorMessage(
+        service.notifyApiError(new GoldApiErrorMessage(
                 Instant.parse("2026-01-05T12:00:00Z"),
                 "https://api.gold.example/price",
                 "timeout",
                 Duration.ofMinutes(12)
-        );
+        ));
 
-        service.notifyApiError(message);
-
-        verify(mailSender).send(mimeMessage);
-        assertThat(mimeMessage.getSubject()).isEqualTo("Gold Price API ERROR");
-        String content = readContent(mimeMessage.getContent());
+        verify(mailSender).send(ongoingMime);
+        assertThat(ongoingMime.getSubject()).isEqualTo("Gold Price API ERROR");
+        String content = readContent(ongoingMime.getContent());
         assertThat(content).contains("Gold Price API ERROR");
         assertThat(content).contains("api=https://api.gold.example/price");
         assertThat(content).contains("error=timeout");
+        assertThat(content).contains("12m");
+        assertThat(content).contains("time (UTC+8)=2026-01-05 20:00:00");
         assertThat(content).contains("已连续失败时长");
         assertThat(content).contains("color:#d32f2f");
+
+        service.notifyApiError(new GoldApiErrorMessage(
+                Instant.parse("2026-01-05T12:00:00Z"),
+                "https://api.gold.example/price",
+                "timeout",
+                Duration.ZERO
+        ));
+        String firstContent = readContent(firstMime.getContent());
+        assertThat(firstContent).contains("API 首次探测失败");
+        assertThat(firstContent).doesNotContain("PT0S");
     }
 
     @Test
@@ -80,7 +91,9 @@ class GoldAlertEmailServiceApiTemplateTest {
         String content = readContent(mimeMessage.getContent());
         assertThat(content).contains("Gold Price API RESUME");
         assertThat(content).contains("resumeTime=2026-01-05 12:30:00");
+        assertThat(content).contains("resumeTime (UTC+8)=2026-01-05 20:30:00");
         assertThat(content).contains("firstFailureTime=2026-01-05 12:00:00");
+        assertThat(content).contains("downtime=30m");
         assertThat(content).contains("api=https://api.gold.example/price");
     }
 

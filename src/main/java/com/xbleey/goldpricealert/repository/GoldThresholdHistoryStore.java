@@ -19,4 +19,10 @@ public interface GoldThresholdHistoryStore {
     boolean markTriggered(Long id, Instant triggeredAt, BigDecimal triggeredPrice);
 
     boolean markCleared(Long id);
+
+    default int clearAllPending() {
+        return findLatestPending()
+                .map(record -> markCleared(record.getId()) ? 1 : 0)
+                .orElse(0);
+    }
 }

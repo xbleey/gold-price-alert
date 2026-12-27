@@ -1,11 +1,15 @@
 package com.xbleey.goldpricealert.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -14,6 +18,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class GoldAlertLevelConfigStoreTest {
@@ -31,6 +37,25 @@ class GoldAlertLevelConfigStoreTest {
         assertThat(levels.getFirst().levelName()).isEqualTo("P1");
         assertThat(levels.getLast().levelName()).isEqualTo("P5");
         assertThat(fixture.cache().get()).isNotBlank();
+    }
+
+    @Test
+    void redisReadFailureDoesNotOverwriteRedisWithDefaults() {
+        StringRedisTemplate redisTemplate = mock(StringRedisTemplate.class);
+        @SuppressWarnings("unchecked")
+        ValueOperations<String, String> ops = mock(ValueOperations.class);
+        when(redisTemplate.opsForValue()).thenReturn(ops);
+        when(ops.get(LEVEL_KEY)).thenThrow(new RuntimeException("redis timeout"));
+        GoldAlertLevelConfigStore store = new GoldAlertLevelConfigStore(
+                redisTemplate,
+                JsonMapper.builder().build(),
+                Clock.fixed(Instant.parse("2026-01-05T12:00:00Z"), ZoneOffset.UTC)
+        );
+
+        List<GoldAlertLevelConfig> fallback = store.listLevels();
+
+        assertThat(fallback).hasSize(5);
+        verify(ops, never()).set(anyString(), anyString());
     }
 
     @Test
@@ -54,7 +79,7 @@ class GoldAlertLevelConfigStoreTest {
         assertThat(created.thresholdPercent()).isEqualByComparingTo("0.99");
         assertThat(store.listLevels()).extracting(GoldAlertLevelConfig::levelName).contains("P6");
 
-        GoldAlertLevelConfig updated = store.updateLevel("P6", new BigDecimal("0.20"), 8, 1);
+        GoldAlertLevelConfig updated = store.updateLevel("P6", new BigDecimal("0.200"), 8, 1);
         assertThat(updated.thresholdPercent()).isEqualByComparingTo("0.20");
         assertThat(updated.windowMinutes()).isEqualTo(8);
         assertThat(updated.cooldownMinutes()).isEqualTo(1);
@@ -80,22 +105,30 @@ class GoldAlertLevelConfigStoreTest {
     }
 
     @Test
-    void createRejectsInvalidThresholdAndWindow() {
+    void createRejectsInvalidThresholdWindowAndExcessiveRank() {
         Fixture fixture = newFixture();
         GoldAlertLevelConfigStore store = fixture.store();
         store.listLevels();
 
+        assertThatThrownBy(() -> store.createLevel("P6", BigDecimal.ZERO, 1, 0))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("> 0 and <= 10");
+
         assertThatThrownBy(() -> store.createLevel("P6", new BigDecimal("10.01"), 1, 0))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("between 0 and 10");
+                .hasMessageContaining("> 0 and <= 10");
 
         assertThatThrownBy(() -> store.createLevel("P6", new BigDecimal("0.123"), 1, 0))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("scale must be <= 2");
 
-        assertThatThrownBy(() -> store.createLevel("P6", new BigDecimal("0.12"), -1, 0))
+        assertThatThrownBy(() -> store.createLevel("P6", new BigDecimal("0.12"), 0, 0))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("window must be >= 0");
+                .hasMessageContaining("window must be > 0");
+
+        assertThatThrownBy(() -> store.createLevel("P10000", new BigDecimal("0.50"), 5, 0))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("invalid levelName");
     }
 
     private Fixture newFixture() {
@@ -113,7 +146,7 @@ class GoldAlertLevelConfigStoreTest {
             }
             return null;
         }).when(ops).set(anyString(), anyString());
-        ObjectMapper objectMapper = new ObjectMapper().findAndRegisterModules();
+        ObjectMapper objectMapper = JsonMapper.builder().build();
         GoldAlertLevelConfigStore store = new GoldAlertLevelConfigStore(redisTemplate, objectMapper);
         return new Fixture(store, cache);
     }

@@ -11,6 +11,10 @@ import java.util.Optional;
 
 public class InMemoryGoldPriceSnapshotStore implements GoldPriceSnapshotStore {
 
+    private static final Comparator<GoldPriceSnapshot> ASC_ORDER = Comparator
+            .comparing(GoldPriceSnapshot::getFetchedAt)
+            .thenComparing(GoldPriceSnapshot::getId, Comparator.nullsLast(Comparator.naturalOrder()));
+
     private final List<GoldPriceSnapshot> snapshots = new ArrayList<>();
     private long sequence = 1;
 
@@ -47,19 +51,29 @@ public class InMemoryGoldPriceSnapshotStore implements GoldPriceSnapshotStore {
     }
 
     @Override
+    public int deleteOlderThan(Instant cutoff) {
+        if (cutoff == null) {
+            return 0;
+        }
+        int before = snapshots.size();
+        snapshots.removeIf(snapshot -> snapshot.getFetchedAt() != null && snapshot.getFetchedAt().isBefore(cutoff));
+        return before - snapshots.size();
+    }
+
+    @Override
     public Optional<GoldPriceSnapshot> findSnapshotAtOrBefore(Instant target) {
         if (target == null) {
             return Optional.empty();
         }
         return snapshots.stream()
                 .filter(snapshot -> !snapshot.getFetchedAt().isAfter(target))
-                .max(Comparator.comparing(GoldPriceSnapshot::getFetchedAt));
+                .max(ASC_ORDER);
     }
 
     @Override
     public List<GoldPriceSnapshot> findAllAsc() {
         return snapshots.stream()
-                .sorted(Comparator.comparing(GoldPriceSnapshot::getFetchedAt))
+                .sorted(ASC_ORDER)
                 .toList();
     }
 
@@ -67,7 +81,7 @@ public class InMemoryGoldPriceSnapshotStore implements GoldPriceSnapshotStore {
     public List<GoldPriceSnapshot> findRecentDesc(int limit) {
         int safeLimit = Math.max(0, limit);
         return snapshots.stream()
-                .sorted(Comparator.comparing(GoldPriceSnapshot::getFetchedAt).reversed())
+                .sorted(ASC_ORDER.reversed())
                 .limit(safeLimit)
                 .toList();
     }

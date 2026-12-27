@@ -22,8 +22,8 @@ public class AiChatSession {
     @TableField("session_id")
     private String sessionId;
 
-    @TableField("username")
-    private String username;
+    @TableField("user_id")
+    private Long userId;
 
     @TableField("title")
     private String title;

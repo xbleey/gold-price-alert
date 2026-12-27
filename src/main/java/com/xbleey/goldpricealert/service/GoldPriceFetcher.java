@@ -1,6 +1,5 @@
 package com.xbleey.goldpricealert.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xbleey.goldpricealert.config.GoldProperties;
 import com.xbleey.goldpricealert.model.GoldApiResponse;
 import com.xbleey.goldpricealert.model.GoldPriceSnapshot;
@@ -11,16 +10,21 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import tools.jackson.databind.ObjectMapper;
 
+import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.DayOfWeek;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.Month;
 import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Optional;
+import java.util.concurrent.locks.ReentrantLock;
 
 @Service
 public class GoldPriceFetcher {
@@ -28,6 +32,8 @@ public class GoldPriceFetcher {
     private static final Logger log = LoggerFactory.getLogger(GoldPriceFetcher.class);
     private static final int MAX_FETCH_ATTEMPTS = 4;
     private static final Duration RETRY_DELAY = Duration.ofSeconds(5);
+    private static final LocalTime MARKET_WEEKEND_BOUNDARY_UTC = LocalTime.of(22, 0);
+    private static final DateTimeFormatter LOG_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     private final OkHttpClient okHttpClient;
     private final ObjectMapper objectMapper;
@@ -38,6 +44,7 @@ public class GoldPriceFetcher {
     private final GoldApiStatusMonitor apiStatusMonitor;
     private final FetchRetrySleeper retrySleeper;
     private final Clock clock;
+    private final ReentrantLock fetchLock = new ReentrantLock();
 
     public GoldPriceFetcher(
             OkHttpClient okHttpClient,
@@ -66,10 +73,44 @@ public class GoldPriceFetcher {
         if (!shouldFetchNow()) {
             return;
         }
-        fetchOnce();
+        if (!fetchLock.tryLock()) {
+            log.debug("Skip scheduled fetch: another fetch is already in progress");
+            return;
+        }
+        try {
+            fetchOnceInternal();
+        } finally {
+            fetchLock.unlock();
+        }
+    }
+
+    @Scheduled(cron = "0 0 3 * * *", zone = "UTC")
+    public void cleanupExpiredSnapshots() {
+        int retentionDays = properties.getSnapshotRetentionDays();
+        if (retentionDays <= 0) {
+            return;
+        }
+        Instant cutoff = Instant.now(clock).minus(Duration.ofDays(retentionDays));
+        try {
+            int deleted = history.cleanupOlderThan(cutoff);
+            if (deleted > 0) {
+                log.info("Cleaned up {} expired gold price snapshots older than {}", deleted, cutoff);
+            }
+        } catch (Exception ex) {
+            log.warn("Failed to clean up expired gold price snapshots", ex);
+        }
     }
 
     public Optional<GoldPriceSnapshot> fetchOnce() {
+        fetchLock.lock();
+        try {
+            return fetchOnceInternal();
+        } finally {
+            fetchLock.unlock();
+        }
+    }
+
+    private Optional<GoldPriceSnapshot> fetchOnceInternal() {
         Request request = new Request.Builder()
                 .url(properties.getApiUrl().toString())
                 .get()
@@ -115,10 +156,9 @@ public class GoldPriceFetcher {
     }
 
     private boolean shouldFetchNow() {
-        Instant now = Instant.now(clock);
-        LocalDate utcDate = now.atZone(ZoneOffset.UTC).toLocalDate();
-        if (!isTradingDayUtc(utcDate)) {
-            log.debug("Skip fetch: outside trading day (UTC), date={}", utcDate);
+        ZonedDateTime utcNow = Instant.now(clock).atZone(ZoneOffset.UTC);
+        if (!isMarketOpenUtc(utcNow)) {
+            log.debug("Skip fetch: outside XAU/USD trading window (UTC), time={}", utcNow);
             return false;
         }
         return true;
@@ -139,11 +179,17 @@ public class GoldPriceFetcher {
                     httpResponse.body().byteStream(),
                     GoldApiResponse.class
             );
+            if (response == null || response.price() == null || response.price().compareTo(BigDecimal.ZERO) <= 0) {
+                String detail = "Invalid price in Gold API response: " + (response == null ? "null" : response.price());
+                log.warn(detail);
+                return FetchAttemptResult.failure(detail);
+            }
             Instant fetchedAt = Instant.now(clock);
             GoldPriceSnapshot snapshot = new GoldPriceSnapshot(fetchedAt, response);
-            String updatedAtFormatted = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+            Instant displayTime = response.updatedAt() != null ? response.updatedAt() : fetchedAt;
+            String updatedAtFormatted = LOG_TIME_FORMATTER
                     .withZone(clock.getZone())
-                    .format(response.updatedAt());
+                    .format(displayTime);
             return FetchAttemptResult.success(snapshot, updatedAtFormatted);
         } catch (Exception ex) {
             log.warn("Failed to fetch gold price", ex);
@@ -162,43 +208,31 @@ public class GoldPriceFetcher {
         }
     }
 
-    private static boolean isTradingDayUtc(LocalDate utcDate) {
-        DayOfWeek dayOfWeek = utcDate.getDayOfWeek();
-        if (dayOfWeek == DayOfWeek.SATURDAY || dayOfWeek == DayOfWeek.SUNDAY) {
+    static boolean isMarketOpenUtc(ZonedDateTime utcNow) {
+        DayOfWeek dayOfWeek = utcNow.getDayOfWeek();
+        LocalTime time = utcNow.toLocalTime();
+        if (dayOfWeek == DayOfWeek.SATURDAY) {
             return false;
         }
-        return !isLondonHoliday(utcDate);
+        if (dayOfWeek == DayOfWeek.FRIDAY && !time.isBefore(MARKET_WEEKEND_BOUNDARY_UTC)) {
+            return false;
+        }
+        if (dayOfWeek == DayOfWeek.SUNDAY && time.isBefore(MARKET_WEEKEND_BOUNDARY_UTC)) {
+            return false;
+        }
+        return !isGlobalGoldMarketHoliday(utcNow.toLocalDate());
     }
 
-    private static boolean isLondonHoliday(LocalDate date) {
+    static boolean isGlobalGoldMarketHoliday(LocalDate date) {
         int year = date.getYear();
-        if (isFixedOrObservedHoliday(date, Month.JANUARY, 1)) {
+        if (date.getMonth() == Month.JANUARY && date.getDayOfMonth() == 1) {
             return true;
         }
-        if (date.equals(observedDate(LocalDate.of(year + 1, Month.JANUARY, 1)))) {
-            return true;
-        }
-        if (isFixedOrObservedHoliday(date, Month.DECEMBER, 25)) {
-            return true;
-        }
-        if (isFixedOrObservedHoliday(date, Month.DECEMBER, 26)) {
+        if (date.getMonth() == Month.DECEMBER && date.getDayOfMonth() == 25) {
             return true;
         }
         LocalDate easterSunday = easterSunday(year);
-        return date.equals(easterSunday.minusDays(2)) || date.equals(easterSunday.plusDays(1));
-    }
-
-    private static boolean isFixedOrObservedHoliday(LocalDate date, Month month, int dayOfMonth) {
-        LocalDate holiday = LocalDate.of(date.getYear(), month, dayOfMonth);
-        return date.equals(holiday) || date.equals(observedDate(holiday));
-    }
-
-    private static LocalDate observedDate(LocalDate date) {
-        return switch (date.getDayOfWeek()) {
-            case SATURDAY -> date.minusDays(1);
-            case SUNDAY -> date.plusDays(1);
-            default -> date;
-        };
+        return date.equals(easterSunday.minusDays(2));
     }
 
     private static LocalDate easterSunday(int year) {

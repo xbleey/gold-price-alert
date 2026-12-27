@@ -38,6 +38,16 @@ public class MyBatisPlusGoldPriceSnapshotStore implements GoldPriceSnapshotStore
     }
 
     @Override
+    public int deleteOlderThan(Instant cutoff) {
+        if (cutoff == null) {
+            return 0;
+        }
+        LambdaQueryWrapper<GoldPriceSnapshot> wrapper = new LambdaQueryWrapper<>();
+        wrapper.lt(GoldPriceSnapshot::getFetchedAt, cutoff);
+        return mapper.delete(wrapper);
+    }
+
+    @Override
     public Optional<GoldPriceSnapshot> findSnapshotAtOrBefore(Instant target) {
         if (target == null) {
             return Optional.empty();
@@ -45,6 +55,7 @@ public class MyBatisPlusGoldPriceSnapshotStore implements GoldPriceSnapshotStore
         LambdaQueryWrapper<GoldPriceSnapshot> wrapper = new LambdaQueryWrapper<>();
         wrapper.le(GoldPriceSnapshot::getFetchedAt, target)
                 .orderByDesc(GoldPriceSnapshot::getFetchedAt)
+                .orderByDesc(GoldPriceSnapshot::getId)
                 .last("limit 1");
         return Optional.ofNullable(mapper.selectOne(wrapper));
     }
@@ -52,7 +63,8 @@ public class MyBatisPlusGoldPriceSnapshotStore implements GoldPriceSnapshotStore
     @Override
     public List<GoldPriceSnapshot> findAllAsc() {
         LambdaQueryWrapper<GoldPriceSnapshot> wrapper = new LambdaQueryWrapper<>();
-        wrapper.orderByAsc(GoldPriceSnapshot::getFetchedAt);
+        wrapper.orderByAsc(GoldPriceSnapshot::getFetchedAt)
+                .orderByAsc(GoldPriceSnapshot::getId);
         return List.copyOf(mapper.selectList(wrapper));
     }
 
@@ -64,6 +76,7 @@ public class MyBatisPlusGoldPriceSnapshotStore implements GoldPriceSnapshotStore
         }
         LambdaQueryWrapper<GoldPriceSnapshot> wrapper = new LambdaQueryWrapper<>();
         wrapper.orderByDesc(GoldPriceSnapshot::getFetchedAt)
+                .orderByDesc(GoldPriceSnapshot::getId)
                 .last("limit " + safeLimit);
         return List.copyOf(mapper.selectList(wrapper));
     }

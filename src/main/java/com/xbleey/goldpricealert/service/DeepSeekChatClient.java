@@ -1,28 +1,35 @@
 package com.xbleey.goldpricealert.service;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.xbleey.goldpricealert.config.AiChatProperties;
+import okhttp3.Call;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 import okhttp3.ResponseBody;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.function.Consumer;
 
 @Component
 public class DeepSeekChatClient {
 
+    private static final Logger log = LoggerFactory.getLogger(DeepSeekChatClient.class);
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+    private static final int MAX_ERROR_BODY_LOG_LENGTH = 512;
 
     private final OkHttpClient okHttpClient;
     private final ObjectMapper objectMapper;
@@ -36,7 +43,8 @@ public class DeepSeekChatClient {
 
     public ChatResult chat(List<Message> messages) {
         Request request = buildRequest(messages, false);
-        try (Response response = client().newCall(request).execute()) {
+        Call call = client().newCall(request);
+        try (Response response = call.execute()) {
             ensureSuccessful(response);
             ResponseBody body = response.body();
             if (body == null) {
@@ -52,17 +60,32 @@ public class DeepSeekChatClient {
             );
         } catch (AiChatException ex) {
             throw ex;
+        } catch (JacksonException ex) {
+            throw AiChatException.upstreamError("failed to parse DeepSeek API response", ex);
         } catch (IOException ex) {
             throw AiChatException.upstreamUnavailable("failed to call DeepSeek API", ex);
         }
     }
 
     public ChatResult streamChat(List<Message> messages, StreamDeltaHandler deltaHandler) {
+        return streamChat(messages, deltaHandler, null);
+    }
+
+    public ChatResult streamChat(
+            List<Message> messages,
+            StreamDeltaHandler deltaHandler,
+            Consumer<Call> callRegistrar
+    ) {
         Request request = buildRequest(messages, true);
         StringBuilder content = new StringBuilder();
         String finishReason = null;
         Usage usage = null;
-        try (Response response = client().newCall(request).execute()) {
+        boolean doneReceived = false;
+        Call call = client().newCall(request);
+        if (callRegistrar != null) {
+            callRegistrar.accept(call);
+        }
+        try (Response response = call.execute()) {
             ensureSuccessful(response);
             ResponseBody body = response.body();
             if (body == null) {
@@ -71,11 +94,15 @@ public class DeepSeekChatClient {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(body.byteStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
+                    if (call.isCanceled()) {
+                        throw new StreamCancelledException("DeepSeek stream cancelled");
+                    }
                     String payload = parseDataLine(line);
                     if (payload == null) {
                         continue;
                     }
                     if ("[DONE]".equals(payload)) {
+                        doneReceived = true;
                         break;
                     }
                     JsonNode root = objectMapper.readTree(payload);
@@ -95,14 +122,27 @@ public class DeepSeekChatClient {
                     String delta = textOrNull(choice.path("delta").path("content"));
                     if (delta != null && !delta.isEmpty()) {
                         content.append(delta);
-                        deltaHandler.onDelta(delta);
+                        try {
+                            deltaHandler.onDelta(delta);
+                        } catch (IOException ex) {
+                            call.cancel();
+                            throw new StreamCancelledException("SSE client disconnected during streaming", ex);
+                        }
                     }
                 }
             }
+            if (!doneReceived && finishReason == null) {
+                throw AiChatException.upstreamError("DeepSeek API stream terminated prematurely without completion", null);
+            }
             return new ChatResult(content.toString(), finishReason, usage);
-        } catch (AiChatException ex) {
+        } catch (AiChatException | StreamCancelledException ex) {
             throw ex;
+        } catch (JacksonException ex) {
+            throw AiChatException.upstreamError("failed to parse DeepSeek API stream payload", ex);
         } catch (IOException ex) {
+            if (call.isCanceled()) {
+                throw new StreamCancelledException("DeepSeek stream cancelled", ex);
+            }
             throw AiChatException.upstreamUnavailable("failed to call DeepSeek API", ex);
         }
     }
@@ -116,8 +156,11 @@ public class DeepSeekChatClient {
             messageNode.put("role", message.role());
             messageNode.put("content", message.content());
         }
-        root.putObject("thinking").put("type", properties.getThinking());
-        root.put("temperature", properties.getTemperature());
+        String thinkingMode = properties.getThinking();
+        root.putObject("thinking").put("type", thinkingMode);
+        if (!"enabled".equalsIgnoreCase(thinkingMode)) {
+            root.put("temperature", properties.getTemperature());
+        }
         root.put("max_tokens", properties.getMaxTokens());
         root.put("stream", stream);
         if (stream) {
@@ -144,11 +187,37 @@ public class DeepSeekChatClient {
         if (response.isSuccessful()) {
             return;
         }
-        String message = "DeepSeek API returned HTTP status " + response.code();
-        if (response.code() == 429 || response.code() == 500 || response.code() == 503) {
+        int code = response.code();
+        String errorBody = readTruncatedErrorBody(response.body());
+        if (errorBody != null && !errorBody.isBlank()) {
+            log.warn("DeepSeek API error response: status={} body={}", code, errorBody);
+        } else {
+            log.warn("DeepSeek API error response: status={}", code);
+        }
+        String message = "DeepSeek API returned HTTP status " + code;
+        if (code == 429 || code == 500 || code == 502 || code == 503 || code == 504) {
             throw AiChatException.upstreamUnavailable(message, null);
         }
         throw AiChatException.upstreamError(message, null);
+    }
+
+    private String readTruncatedErrorBody(ResponseBody body) {
+        if (body == null) {
+            return null;
+        }
+        try {
+            String raw = body.string();
+            if (raw.isBlank()) {
+                return null;
+            }
+            String oneLine = raw.replaceAll("\\s+", " ").trim();
+            if (oneLine.length() <= MAX_ERROR_BODY_LOG_LENGTH) {
+                return oneLine;
+            }
+            return oneLine.substring(0, MAX_ERROR_BODY_LOG_LENGTH) + "...";
+        } catch (IOException ex) {
+            return null;
+        }
     }
 
     private JsonNode firstChoice(JsonNode root) {
@@ -186,7 +255,7 @@ public class DeepSeekChatClient {
         if (node == null || node.isMissingNode() || node.isNull()) {
             return null;
         }
-        return node.asText();
+        return node.asString();
     }
 
     private String parseDataLine(String line) {
@@ -212,5 +281,16 @@ public class DeepSeekChatClient {
     @FunctionalInterface
     public interface StreamDeltaHandler {
         void onDelta(String content) throws IOException;
+    }
+
+    public static class StreamCancelledException extends RuntimeException {
+
+        public StreamCancelledException(String message) {
+            super(message);
+        }
+
+        public StreamCancelledException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 }

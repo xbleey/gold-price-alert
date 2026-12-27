@@ -34,6 +34,7 @@ public class MyBatisPlusGoldThresholdHistoryStore implements GoldThresholdHistor
     public Optional<GoldThresholdHistory> findLatest() {
         LambdaQueryWrapper<GoldThresholdHistory> wrapper = new LambdaQueryWrapper<>();
         wrapper.orderByDesc(GoldThresholdHistory::getSetAt)
+                .orderByDesc(GoldThresholdHistory::getId)
                 .last("limit 1");
         return Optional.ofNullable(mapper.selectOne(wrapper));
     }
@@ -43,6 +44,7 @@ public class MyBatisPlusGoldThresholdHistoryStore implements GoldThresholdHistor
         LambdaQueryWrapper<GoldThresholdHistory> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(GoldThresholdHistory::getStatus, GoldThresholdHistory.STATUS_PENDING)
                 .orderByDesc(GoldThresholdHistory::getSetAt)
+                .orderByDesc(GoldThresholdHistory::getId)
                 .last("limit 1");
         return Optional.ofNullable(mapper.selectOne(wrapper));
     }
@@ -71,5 +73,13 @@ public class MyBatisPlusGoldThresholdHistoryStore implements GoldThresholdHistor
                 .eq(GoldThresholdHistory::getStatus, GoldThresholdHistory.STATUS_PENDING)
                 .set(GoldThresholdHistory::getStatus, GoldThresholdHistory.STATUS_CLEARED);
         return mapper.update(null, wrapper) > 0;
+    }
+
+    @Override
+    public int clearAllPending() {
+        LambdaUpdateWrapper<GoldThresholdHistory> wrapper = new LambdaUpdateWrapper<>();
+        wrapper.eq(GoldThresholdHistory::getStatus, GoldThresholdHistory.STATUS_PENDING)
+                .set(GoldThresholdHistory::getStatus, GoldThresholdHistory.STATUS_CLEARED);
+        return mapper.update(null, wrapper);
     }
 }

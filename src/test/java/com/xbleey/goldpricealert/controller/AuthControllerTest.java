@@ -1,12 +1,14 @@
 package com.xbleey.goldpricealert.controller;
 
+import com.xbleey.goldpricealert.service.AuthRateLimitException;
 import com.xbleey.goldpricealert.service.AuthSessionService;
+import com.xbleey.goldpricealert.web.BearerTokenAuthenticationFilter;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockHttpServletRequest;
-import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 
@@ -17,8 +19,8 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class AuthControllerTest {
@@ -28,15 +30,16 @@ class AuthControllerTest {
         AuthSessionService authSessionService = mock(AuthSessionService.class);
         AuthSessionService.AuthSession session = new AuthSessionService.AuthSession(
                 "token-1",
+                1L,
                 "admin",
                 "ADMIN",
                 Instant.parse("2026-02-18T12:00:00Z"),
                 Instant.parse("2026-02-19T00:00:00Z")
         );
-        when(authSessionService.login("admin", "admin")).thenReturn(session);
+        when(authSessionService.login("admin", "admin1234")).thenReturn(session);
         AuthController controller = new AuthController(authSessionService);
 
-        ResponseEntity<Map<String, Object>> response = controller.login(new AuthController.LoginRequest("admin", "admin"));
+        ResponseEntity<Map<String, Object>> response = controller.login(new AuthController.LoginRequest("admin", "admin1234"));
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(response.getBody()).containsEntry("status", "ok");
@@ -57,12 +60,25 @@ class AuthControllerTest {
     }
 
     @Test
-    void logoutDeletesSessionFromRedis() {
+    void loginReturnsTooManyRequestsWhenRateLimited() {
+        AuthSessionService authSessionService = mock(AuthSessionService.class);
+        when(authSessionService.login("admin", "bad-password"))
+                .thenThrow(new AuthRateLimitException("too many failed login attempts"));
+        AuthController controller = new AuthController(authSessionService);
+
+        ResponseEntity<Map<String, Object>> response = controller.login(new AuthController.LoginRequest("admin", "bad-password"));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+        assertThat(response.getBody()).containsEntry("status", "too_many_requests");
+    }
+
+    @Test
+    void logoutDeletesSessionFromRedisWithCaseInsensitiveBearerScheme() {
         AuthSessionService authSessionService = mock(AuthSessionService.class);
         when(authSessionService.logout("token-2")).thenReturn(true);
         AuthController controller = new AuthController(authSessionService);
         MockHttpServletRequest request = new MockHttpServletRequest();
-        request.addHeader("Authorization", "Bearer token-2");
+        request.addHeader("Authorization", "bearer token-2");
 
         ResponseEntity<Map<String, Object>> response = controller.logout(request);
 
@@ -87,19 +103,20 @@ class AuthControllerTest {
     }
 
     @Test
-    void meReturnsCurrentUserContext() {
+    void meReusesCachedSessionAttributeWithoutSecondRedisLookup() {
         AuthSessionService authSessionService = mock(AuthSessionService.class);
         AuthSessionService.AuthSession session = new AuthSessionService.AuthSession(
                 "token-3",
+                1L,
                 "admin",
                 "ADMIN",
                 Instant.parse("2026-02-18T12:00:00Z"),
                 Instant.parse("2026-02-19T00:00:00Z")
         );
-        when(authSessionService.getSession("token-3")).thenReturn(Optional.of(session));
         AuthController controller = new AuthController(authSessionService);
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.addHeader("Authorization", "Bearer token-3");
+        request.setAttribute(BearerTokenAuthenticationFilter.AUTH_SESSION_ATTR, session);
         Authentication authentication = UsernamePasswordAuthenticationToken.authenticated(
                 "admin",
                 null,
@@ -113,6 +130,7 @@ class AuthControllerTest {
         assertThat(response.getBody()).containsEntry("role", "ADMIN");
         assertThat(response.getBody()).containsEntry("expiresAt", Instant.parse("2026-02-19T00:00:00Z"));
         assertThat(response.getBody()).containsEntry("authorities", List.of("ROLE_ADMIN"));
+        verifyNoInteractions(authSessionService);
     }
 
     @Test

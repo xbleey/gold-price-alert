@@ -4,14 +4,21 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.xbleey.goldpricealert.config.AiChatProperties;
 import com.xbleey.goldpricealert.model.AiChatMessage;
 import com.xbleey.goldpricealert.model.AiChatSession;
+import com.xbleey.goldpricealert.model.GoldAlertHistory;
 import com.xbleey.goldpricealert.model.GoldPriceSnapshot;
 import com.xbleey.goldpricealert.repository.AiChatMessageStore;
 import com.xbleey.goldpricealert.repository.AiChatSessionStore;
+import com.xbleey.goldpricealert.repository.GoldAlertHistoryStore;
+import okhttp3.Call;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -20,20 +27,59 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Service
 public class AiChatService {
 
+    private static final Logger log = LoggerFactory.getLogger(AiChatService.class);
+    private static final int RECENT_ALERT_PROMPT_LIMIT = 5;
+    private static final int MAX_TITLE_LENGTH = 120;
+
     private final AiChatSessionStore sessionStore;
     private final AiChatMessageStore messageStore;
+    private final AiChatPersistenceService persistenceService;
     private final DeepSeekChatClient deepSeekChatClient;
     private final AiChatPromptBuilder promptBuilder;
     private final GoldPriceHistory goldPriceHistory;
+    private final GoldThresholdStore thresholdStore;
+    private final GoldAlertHistoryStore alertHistoryStore;
     private final AiChatProperties properties;
     private final Clock clock;
     private final Executor streamExecutor;
+    private final Set<String> inFlightSessions = ConcurrentHashMap.newKeySet();
+
+    @Autowired
+    public AiChatService(
+            AiChatSessionStore sessionStore,
+            AiChatMessageStore messageStore,
+            AiChatPersistenceService persistenceService,
+            DeepSeekChatClient deepSeekChatClient,
+            AiChatPromptBuilder promptBuilder,
+            GoldPriceHistory goldPriceHistory,
+            GoldThresholdStore thresholdStore,
+            GoldAlertHistoryStore alertHistoryStore,
+            AiChatProperties properties,
+            Clock clock,
+            @Qualifier("aiChatStreamExecutor") Executor streamExecutor
+    ) {
+        this.sessionStore = sessionStore;
+        this.messageStore = messageStore;
+        this.persistenceService = persistenceService;
+        this.deepSeekChatClient = deepSeekChatClient;
+        this.promptBuilder = promptBuilder;
+        this.goldPriceHistory = goldPriceHistory;
+        this.thresholdStore = thresholdStore;
+        this.alertHistoryStore = alertHistoryStore;
+        this.properties = properties;
+        this.clock = clock;
+        this.streamExecutor = streamExecutor;
+    }
 
     public AiChatService(
             AiChatSessionStore sessionStore,
@@ -43,105 +89,252 @@ public class AiChatService {
             GoldPriceHistory goldPriceHistory,
             AiChatProperties properties,
             Clock clock,
-            @Qualifier("aiChatStreamExecutor") Executor streamExecutor
+            Executor streamExecutor
     ) {
-        this.sessionStore = sessionStore;
-        this.messageStore = messageStore;
-        this.deepSeekChatClient = deepSeekChatClient;
-        this.promptBuilder = promptBuilder;
-        this.goldPriceHistory = goldPriceHistory;
-        this.properties = properties;
-        this.clock = clock;
-        this.streamExecutor = streamExecutor;
-    }
-
-    public ChatResponse chat(String username, String sessionId, String message) {
-        ChatContext context = prepareContext(username, sessionId, message);
-        DeepSeekChatClient.ChatResult result = deepSeekChatClient.chat(context.messages());
-        persistCompletedRound(context.session(), context.userMessage(), result);
-        return new ChatResponse(
-                context.session().getSessionId(),
-                result.content(),
-                result.finishReason(),
-                result.usage()
+        this(
+                sessionStore,
+                messageStore,
+                new AiChatPersistenceService(sessionStore, messageStore),
+                deepSeekChatClient,
+                promptBuilder,
+                goldPriceHistory,
+                null,
+                GoldAlertHistoryStore.noop(),
+                properties,
+                clock,
+                streamExecutor
         );
     }
 
-    public SseEmitter streamChat(String username, String sessionId, String message) {
+    public ChatResponse chat(Long userId, String sessionId, String message) {
+        ChatContext context = prepareContext(userId, sessionId, message);
+        String activeSessionId = context.session().getSessionId();
+        acquireSessionSlot(activeSessionId);
+        try {
+            Instant userCreatedAt = clock.instant();
+            DeepSeekChatClient.ChatResult result = deepSeekChatClient.chat(context.messages());
+            Instant assistantCreatedAt = clock.instant();
+            persistenceService.persistCompletedRound(
+                    context.session(),
+                    context.newSession(),
+                    context.userMessage(),
+                    result,
+                    properties.getModel(),
+                    userCreatedAt,
+                    assistantCreatedAt
+            );
+            return new ChatResponse(
+                    activeSessionId,
+                    result.content(),
+                    result.finishReason(),
+                    result.usage()
+            );
+        } finally {
+            inFlightSessions.remove(activeSessionId);
+        }
+    }
+
+    public SseEmitter streamChat(Long userId, String sessionId, String message) {
+        // 前置同步校验与归属鉴权，确保无效请求直接返回 400/404/409/503 而非 200 SSE
+        ChatContext context = prepareContext(userId, sessionId, message);
+        String activeSessionId = context.session().getSessionId();
+        acquireSessionSlot(activeSessionId);
+
         SseEmitter emitter = new SseEmitter(properties.getTimeout().plusSeconds(5).toMillis());
-        streamExecutor.execute(() -> streamChatAsync(emitter, username, sessionId, message));
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AtomicReference<Call> activeCall = new AtomicReference<>();
+
+        Runnable cancelUpstream = () -> {
+            cancelled.set(true);
+            Call call = activeCall.get();
+            if (call != null && !call.isCanceled()) {
+                call.cancel();
+            }
+        };
+        emitter.onTimeout(() -> {
+            cancelUpstream.run();
+            emitter.complete();
+        });
+        emitter.onCompletion(cancelUpstream);
+        emitter.onError(ex -> cancelUpstream.run());
+
+        try {
+            streamExecutor.execute(() -> streamChatAsync(emitter, context, cancelled, activeCall));
+        } catch (RuntimeException ex) {
+            inFlightSessions.remove(activeSessionId);
+            throw ex;
+        }
         return emitter;
     }
 
-    public Page<AiChatSession> listSessions(String username, long pageNum, long pageSize) {
-        String normalizedUsername = normalizeUsername(username);
-        return sessionStore.findByUsername(normalizedUsername, pageNum, pageSize);
+    public Page<AiChatSession> listSessions(Long userId, long pageNum, long pageSize) {
+        return sessionStore.findByUserId(validateUserId(userId), pageNum, pageSize);
     }
 
-    public Page<AiChatMessage> listMessages(String username, String sessionId, long pageNum, long pageSize) {
-        AiChatSession session = findOwnedSession(normalizeUsername(username), normalizeSessionId(sessionId));
+    public Page<AiChatMessage> listMessages(Long userId, String sessionId, long pageNum, long pageSize) {
+        AiChatSession session = findOwnedSession(validateUserId(userId), normalizeSessionId(sessionId));
         return messageStore.findBySessionId(session.getSessionId(), pageNum, pageSize);
     }
 
-    private void streamChatAsync(SseEmitter emitter, String username, String sessionId, String message) {
+    public AiChatSession renameSession(Long userId, String sessionId, String newTitle) {
+        AiChatSession session = findOwnedSession(validateUserId(userId), normalizeSessionId(sessionId));
+        String normalizedTitle = validateTitle(newTitle);
+        session.setTitle(normalizedTitle);
+        session.setUpdatedAt(clock.instant());
+        sessionStore.update(session);
+        return session;
+    }
+
+    public boolean deleteSession(Long userId, String sessionId) {
+        Long validUserId = validateUserId(userId);
+        String normalizedSessionId = normalizeSessionId(sessionId);
+        AiChatSession session = findOwnedSession(validUserId, normalizedSessionId);
+        if (inFlightSessions.contains(session.getSessionId())) {
+            throw AiChatException.conflict("chat session has an in-progress request: " + normalizedSessionId);
+        }
+        return persistenceService.deleteSession(session.getSessionId(), validUserId);
+    }
+
+    private void streamChatAsync(
+            SseEmitter emitter,
+            ChatContext context,
+            AtomicBoolean cancelled,
+            AtomicReference<Call> activeCall
+    ) {
+        String activeSessionId = context.session().getSessionId();
         try {
-            ChatContext context = prepareContext(username, sessionId, message);
-            sendEvent(emitter, "session", Map.of("sessionId", context.session().getSessionId()));
+            if (cancelled.get()) {
+                return;
+            }
+            Instant userCreatedAt = clock.instant();
+            sendEvent(emitter, "session", Map.of("sessionId", activeSessionId));
             DeepSeekChatClient.ChatResult result = deepSeekChatClient.streamChat(
                     context.messages(),
-                    delta -> sendEvent(emitter, "delta", Map.of("content", delta))
+                    delta -> {
+                        if (cancelled.get()) {
+                            throw new DeepSeekChatClient.StreamCancelledException("SSE stream already cancelled");
+                        }
+                        sendEvent(emitter, "delta", Map.of("content", delta));
+                    },
+                    call -> {
+                        activeCall.set(call);
+                        if (cancelled.get()) {
+                            call.cancel();
+                        }
+                    }
             );
-            persistCompletedRound(context.session(), context.userMessage(), result);
+            if (cancelled.get()) {
+                return;
+            }
+            Instant assistantCreatedAt = clock.instant();
+            persistenceService.persistCompletedRound(
+                    context.session(),
+                    context.newSession(),
+                    context.userMessage(),
+                    result,
+                    properties.getModel(),
+                    userCreatedAt,
+                    assistantCreatedAt
+            );
             sendEvent(emitter, "done", doneEventBody(result));
             emitter.complete();
+        } catch (DeepSeekChatClient.StreamCancelledException ex) {
+            log.debug("AI chat SSE stream cancelled/disconnected: sessionId={}", activeSessionId);
         } catch (AiChatException ex) {
-            sendErrorAndComplete(emitter, ex.statusCode(), ex.getMessage());
+            if (!cancelled.get()) {
+                sendErrorAndComplete(emitter, ex.statusCode(), ex.getMessage());
+            }
         } catch (Exception ex) {
-            sendErrorAndComplete(emitter, "upstream_error", "AI chat failed");
+            log.warn("Unexpected AI chat streaming failure: sessionId={}", activeSessionId, ex);
+            if (!cancelled.get()) {
+                sendErrorAndComplete(emitter, "upstream_error", "AI chat failed");
+            }
+        } finally {
+            inFlightSessions.remove(activeSessionId);
         }
     }
 
-    private ChatContext prepareContext(String username, String sessionId, String message) {
+    private ChatContext prepareContext(Long userId, String sessionId, String message) {
         if (!properties.hasApiKey()) {
             throw AiChatException.unavailable("DEEPSEEK_API_KEY is not configured");
         }
-        String normalizedUsername = normalizeUsername(username);
+        Long validUserId = validateUserId(userId);
         String normalizedMessage = validateMessage(message);
-        AiChatSession session = resolveSession(normalizedUsername, sessionId, normalizedMessage);
+        ResolvedSession resolved = resolveSession(validUserId, sessionId, normalizedMessage);
 
         List<GoldPriceSnapshot> recentSnapshots = goldPriceHistory.getRecent(properties.getRecentSnapshotLimit());
+        BigDecimal activeThreshold = resolveActiveThreshold();
+        List<GoldAlertHistory> recentAlerts = resolveRecentAlerts();
+
         List<DeepSeekChatClient.Message> messages = new ArrayList<>();
-        messages.add(new DeepSeekChatClient.Message("system", promptBuilder.buildSystemPrompt(recentSnapshots)));
-        messages.addAll(historyMessages(session.getSessionId()));
+        messages.add(new DeepSeekChatClient.Message(
+                "system",
+                promptBuilder.buildSystemPrompt(recentSnapshots, activeThreshold, recentAlerts)
+        ));
+        if (!resolved.newSession()) {
+            messages.addAll(historyMessages(resolved.session().getSessionId()));
+        }
         messages.add(new DeepSeekChatClient.Message("user", normalizedMessage));
-        return new ChatContext(session, normalizedMessage, List.copyOf(messages));
+        return new ChatContext(resolved.session(), resolved.newSession(), normalizedMessage, List.copyOf(messages));
     }
 
-    private AiChatSession resolveSession(String username, String sessionId, String firstMessage) {
+    private ResolvedSession resolveSession(Long userId, String sessionId, String firstMessage) {
         String normalizedSessionId = normalizeOptionalSessionId(sessionId);
         if (normalizedSessionId != null) {
-            return findOwnedSession(username, normalizedSessionId);
+            return new ResolvedSession(findOwnedSession(userId, normalizedSessionId), false);
         }
         Instant now = clock.instant();
         AiChatSession session = new AiChatSession();
         session.setSessionId(UUID.randomUUID().toString().replace("-", ""));
-        session.setUsername(username);
+        session.setUserId(userId);
         session.setTitle(toTitle(firstMessage));
         session.setCreatedAt(now);
         session.setUpdatedAt(now);
-        return sessionStore.save(session);
+        // 新会话仅在首轮对话完成后随消息一起事务入库，避免上游失败产生空会话
+        return new ResolvedSession(session, true);
     }
 
-    private AiChatSession findOwnedSession(String username, String sessionId) {
-        return sessionStore.findBySessionIdAndUsername(sessionId, username)
+    private AiChatSession findOwnedSession(Long userId, String sessionId) {
+        return sessionStore.findBySessionIdAndUserId(sessionId, userId)
                 .orElseThrow(() -> AiChatException.notFound("chat session not found: " + sessionId));
+    }
+
+    private void acquireSessionSlot(String sessionId) {
+        if (!inFlightSessions.add(sessionId)) {
+            throw AiChatException.conflict("chat session already has an in-progress request: " + sessionId);
+        }
+    }
+
+    private BigDecimal resolveActiveThreshold() {
+        if (thresholdStore == null) {
+            return null;
+        }
+        try {
+            return thresholdStore.getThreshold().orElse(null);
+        } catch (Exception ex) {
+            log.debug("Failed to read active threshold for AI prompt", ex);
+            return null;
+        }
+    }
+
+    private List<GoldAlertHistory> resolveRecentAlerts() {
+        if (alertHistoryStore == null) {
+            return List.of();
+        }
+        try {
+            return alertHistoryStore.findRecent(RECENT_ALERT_PROMPT_LIMIT);
+        } catch (Exception ex) {
+            log.debug("Failed to read recent alert history for AI prompt", ex);
+            return List.of();
+        }
     }
 
     private List<DeepSeekChatClient.Message> historyMessages(String sessionId) {
         List<AiChatMessage> recent = new ArrayList<>(
                 messageStore.findRecentBySessionIdDesc(sessionId, properties.getMaxHistoryMessages())
         );
-        recent.sort(Comparator.comparing(AiChatMessage::getCreatedAt).thenComparing(AiChatMessage::getId));
+        recent.sort(Comparator.comparing(AiChatMessage::getCreatedAt)
+                .thenComparing(AiChatMessage::getId, Comparator.nullsLast(Comparator.naturalOrder())));
         return recent.stream()
                 .filter(message -> isChatRole(message.getRole()))
                 .filter(message -> message.getContent() != null && !message.getContent().isBlank())
@@ -152,42 +345,11 @@ public class AiChatService {
                 .toList();
     }
 
-    private void persistCompletedRound(
-            AiChatSession session,
-            String userMessage,
-            DeepSeekChatClient.ChatResult result
-    ) {
-        Instant userCreatedAt = clock.instant();
-        AiChatMessage user = new AiChatMessage();
-        user.setSessionId(session.getSessionId());
-        user.setRole("user");
-        user.setContent(userMessage);
-        user.setCreatedAt(userCreatedAt);
-        messageStore.save(user);
-
-        Instant assistantCreatedAt = clock.instant();
-        DeepSeekChatClient.Usage usage = result.usage();
-        AiChatMessage assistant = new AiChatMessage();
-        assistant.setSessionId(session.getSessionId());
-        assistant.setRole("assistant");
-        assistant.setContent(result.content());
-        assistant.setModel(properties.getModel());
-        assistant.setFinishReason(result.finishReason());
-        assistant.setPromptTokens(usage == null ? null : usage.promptTokens());
-        assistant.setCompletionTokens(usage == null ? null : usage.completionTokens());
-        assistant.setTotalTokens(usage == null ? null : usage.totalTokens());
-        assistant.setCreatedAt(assistantCreatedAt);
-        messageStore.save(assistant);
-
-        session.setUpdatedAt(assistantCreatedAt);
-        sessionStore.update(session);
-    }
-
-    private String normalizeUsername(String username) {
-        if (username == null || username.isBlank()) {
-            throw AiChatException.badRequest("username must not be blank");
+    private Long validateUserId(Long userId) {
+        if (userId == null || userId <= 0) {
+            throw AiChatException.badRequest("authenticated userId is required");
         }
-        return username.trim();
+        return userId;
     }
 
     private String validateMessage(String message) {
@@ -200,6 +362,20 @@ public class AiChatService {
         }
         if (normalized.length() > properties.getMaxUserMessageLength()) {
             throw AiChatException.badRequest("message length must be <= " + properties.getMaxUserMessageLength());
+        }
+        return normalized;
+    }
+
+    private String validateTitle(String title) {
+        if (title == null) {
+            throw AiChatException.badRequest("title must not be null");
+        }
+        String normalized = title.replaceAll("\\s+", " ").trim();
+        if (normalized.isEmpty()) {
+            throw AiChatException.badRequest("title must not be blank");
+        }
+        if (normalized.length() > MAX_TITLE_LENGTH) {
+            throw AiChatException.badRequest("title length must be <= " + MAX_TITLE_LENGTH);
         }
         return normalized;
     }
@@ -237,7 +413,11 @@ public class AiChatService {
     }
 
     private void sendEvent(SseEmitter emitter, String name, Object data) throws IOException {
-        emitter.send(SseEmitter.event().name(name).data(data));
+        try {
+            emitter.send(SseEmitter.event().name(name).data(data));
+        } catch (IllegalStateException ex) {
+            throw new IOException("SSE emitter is already completed", ex);
+        }
     }
 
     private void sendErrorAndComplete(SseEmitter emitter, String status, String message) {
@@ -247,8 +427,8 @@ public class AiChatService {
                     "message", message
             ));
             emitter.complete();
-        } catch (IOException sendEx) {
-            emitter.completeWithError(sendEx);
+        } catch (Exception sendEx) {
+            log.debug("Failed to send SSE error event", sendEx);
         }
     }
 
@@ -271,8 +451,12 @@ public class AiChatService {
         return body;
     }
 
+    private record ResolvedSession(AiChatSession session, boolean newSession) {
+    }
+
     private record ChatContext(
             AiChatSession session,
+            boolean newSession,
             String userMessage,
             List<DeepSeekChatClient.Message> messages
     ) {

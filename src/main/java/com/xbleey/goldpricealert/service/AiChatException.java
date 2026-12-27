@@ -21,6 +21,10 @@ public class AiChatException extends RuntimeException {
         return new AiChatException(HttpStatus.NOT_FOUND, "not_found", message, null);
     }
 
+    public static AiChatException conflict(String message) {
+        return new AiChatException(HttpStatus.CONFLICT, "conflict", message, null);
+    }
+
     public static AiChatException unavailable(String message) {
         return new AiChatException(HttpStatus.SERVICE_UNAVAILABLE, "ai_unavailable", message, null);
     }

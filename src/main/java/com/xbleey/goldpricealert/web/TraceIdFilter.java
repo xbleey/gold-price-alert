@@ -26,6 +26,7 @@ public class TraceIdFilter extends OncePerRequestFilter {
             "^[\\da-f]{2}-([\\da-f]{32})-[\\da-f]{16}-[\\da-f]{2}$",
             Pattern.CASE_INSENSITIVE
     );
+    private static final Pattern SAFE_TRACE_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._-]{1,64}$");
 
     @Override
     protected void doFilterInternal(HttpServletRequest request,
@@ -50,8 +51,11 @@ public class TraceIdFilter extends OncePerRequestFilter {
             }
         }
         String headerTraceId = request.getHeader(TRACE_ID_HEADER);
-        if (headerTraceId != null && !headerTraceId.isBlank()) {
-            return headerTraceId.trim();
+        if (headerTraceId != null) {
+            String trimmed = headerTraceId.trim();
+            if (SAFE_TRACE_ID_PATTERN.matcher(trimmed).matches()) {
+                return trimmed;
+            }
         }
         return UUID.randomUUID().toString().replace("-", "");
     }

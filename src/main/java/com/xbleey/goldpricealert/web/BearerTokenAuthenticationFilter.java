@@ -10,15 +10,13 @@ import org.springframework.security.authentication.AbstractAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.web.authentication.WebAuthenticationDetailsSource;
-import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
 
-@Component
 public class BearerTokenAuthenticationFilter extends OncePerRequestFilter {
 
-    private static final String BEARER_PREFIX = "Bearer ";
+    public static final String AUTH_SESSION_ATTR = BearerTokenAuthenticationFilter.class.getName() + ".AUTH_SESSION";
 
     private final AuthSessionService authSessionService;
 
@@ -33,31 +31,18 @@ public class BearerTokenAuthenticationFilter extends OncePerRequestFilter {
             FilterChain filterChain
     ) throws ServletException, IOException {
         if (SecurityContextHolder.getContext().getAuthentication() == null) {
-            String token = extractBearerToken(request.getHeader(HttpHeaders.AUTHORIZATION));
+            String token = BearerTokenExtractor.extract(request.getHeader(HttpHeaders.AUTHORIZATION));
             if (token != null) {
                 authSessionService.getSession(token).ifPresent(session -> {
                     Authentication authentication = authSessionService.toAuthentication(session);
                     if (authentication instanceof AbstractAuthenticationToken tokenAuth) {
                         tokenAuth.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
                     }
+                    request.setAttribute(AUTH_SESSION_ATTR, session);
                     SecurityContextHolder.getContext().setAuthentication(authentication);
                 });
             }
         }
         filterChain.doFilter(request, response);
-    }
-
-    private String extractBearerToken(String authorizationHeader) {
-        if (authorizationHeader == null || authorizationHeader.isBlank()) {
-            return null;
-        }
-        if (!authorizationHeader.startsWith(BEARER_PREFIX)) {
-            return null;
-        }
-        String token = authorizationHeader.substring(BEARER_PREFIX.length()).trim();
-        if (token.isEmpty()) {
-            return null;
-        }
-        return token;
     }
 }

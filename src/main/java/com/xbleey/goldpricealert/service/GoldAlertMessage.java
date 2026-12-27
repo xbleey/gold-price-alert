@@ -1,14 +1,12 @@
 package com.xbleey.goldpricealert.service;
 
 import com.xbleey.goldpricealert.model.GoldPriceSnapshot;
-import lombok.experimental.Accessors;
 
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 
-@Accessors(fluent = true)
 public record GoldAlertMessage(
         String levelName,
         int levelRank,

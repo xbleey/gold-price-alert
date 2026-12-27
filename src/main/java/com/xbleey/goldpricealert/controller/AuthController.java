@@ -1,6 +1,9 @@
 package com.xbleey.goldpricealert.controller;
 
+import com.xbleey.goldpricealert.service.AuthRateLimitException;
 import com.xbleey.goldpricealert.service.AuthSessionService;
+import com.xbleey.goldpricealert.web.BearerTokenAuthenticationFilter;
+import com.xbleey.goldpricealert.web.BearerTokenExtractor;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -15,14 +18,12 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
-import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 
 @RestController
 @RequestMapping("/auth")
 public class AuthController {
-
-    private static final String BEARER_PREFIX = "Bearer ";
 
     private final AuthSessionService authSessionService;
 
@@ -33,7 +34,7 @@ public class AuthController {
     @PostMapping("/login")
     public ResponseEntity<Map<String, Object>> login(@RequestBody(required = false) LoginRequest request) {
         if (request == null) {
-            return badRequest("request body must not be null");
+            return ApiResponses.badRequest("request body must not be null");
         }
         try {
             AuthSessionService.AuthSession session = authSessionService.login(request.username(), request.password());
@@ -46,17 +47,19 @@ public class AuthController {
                     "role", session.role()
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
+        } catch (AuthRateLimitException ex) {
+            return ApiResponses.tooManyRequests(ex.getMessage());
         } catch (AuthenticationException ex) {
-            return unauthorized("invalid username or password");
+            return ApiResponses.unauthorized("invalid username or password");
         } catch (IllegalStateException ex) {
-            return response(HttpStatus.INTERNAL_SERVER_ERROR, "internal_error", "login failed");
+            return ApiResponses.error(HttpStatus.INTERNAL_SERVER_ERROR, "internal_error", "login failed");
         }
     }
 
     @PostMapping("/logout")
     public ResponseEntity<Map<String, Object>> logout(HttpServletRequest request) {
-        String token = extractBearerToken(request.getHeader(HttpHeaders.AUTHORIZATION));
+        String token = BearerTokenExtractor.extract(request.getHeader(HttpHeaders.AUTHORIZATION));
         if (token == null) {
             return ResponseEntity.ok(Map.of(
                     "status", "logged_out",
@@ -70,62 +73,42 @@ public class AuthController {
                     "revoked", revoked
             ));
         } catch (IllegalStateException ex) {
-            return response(HttpStatus.INTERNAL_SERVER_ERROR, "internal_error", "logout failed");
+            return ApiResponses.error(HttpStatus.INTERNAL_SERVER_ERROR, "internal_error", "logout failed");
         }
     }
 
     @GetMapping("/me")
     public ResponseEntity<Map<String, Object>> me(HttpServletRequest request, Authentication authentication) {
         if (authentication == null || !authentication.isAuthenticated()) {
-            return unauthorized("invalid or expired token");
+            return ApiResponses.unauthorized("invalid or expired token");
         }
-        String token = extractBearerToken(request.getHeader(HttpHeaders.AUTHORIZATION));
-        if (token == null) {
-            return unauthorized("invalid or expired token");
-        }
-        return authSessionService.getSession(token)
+        Optional<AuthSessionService.AuthSession> sessionOpt = resolveSession(request);
+        return sessionOpt
                 .map(session -> ResponseEntity.ok(Map.of(
                         "username", session.username(),
                         "role", session.role(),
                         "authorities", extractAuthorities(authentication),
                         "expiresAt", session.expiresAt()
                 )))
-                .orElseGet(() -> unauthorized("invalid or expired token"));
+                .orElseGet(() -> ApiResponses.unauthorized("invalid or expired token"));
+    }
+
+    private Optional<AuthSessionService.AuthSession> resolveSession(HttpServletRequest request) {
+        Object attr = request.getAttribute(BearerTokenAuthenticationFilter.AUTH_SESSION_ATTR);
+        if (attr instanceof AuthSessionService.AuthSession cachedSession) {
+            return Optional.of(cachedSession);
+        }
+        String token = BearerTokenExtractor.extract(request.getHeader(HttpHeaders.AUTHORIZATION));
+        if (token == null) {
+            return Optional.empty();
+        }
+        return authSessionService.getSession(token);
     }
 
     private List<String> extractAuthorities(Authentication authentication) {
         return authentication.getAuthorities().stream()
                 .map(GrantedAuthority::getAuthority)
                 .toList();
-    }
-
-    private String extractBearerToken(String authorizationHeader) {
-        if (authorizationHeader == null || authorizationHeader.isBlank()) {
-            return null;
-        }
-        if (!authorizationHeader.startsWith(BEARER_PREFIX)) {
-            return null;
-        }
-        String token = authorizationHeader.substring(BEARER_PREFIX.length()).trim();
-        if (token.isEmpty()) {
-            return null;
-        }
-        return token;
-    }
-
-    private ResponseEntity<Map<String, Object>> badRequest(String message) {
-        return response(HttpStatus.BAD_REQUEST, "bad_request", message);
-    }
-
-    private ResponseEntity<Map<String, Object>> unauthorized(String message) {
-        return response(HttpStatus.UNAUTHORIZED, "unauthorized", message);
-    }
-
-    private ResponseEntity<Map<String, Object>> response(HttpStatus status, String code, String message) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("status", code);
-        body.put("message", message);
-        return ResponseEntity.status(status).body(body);
     }
 
     public record LoginRequest(String username, String password) {

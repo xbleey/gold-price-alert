@@ -6,17 +6,14 @@ import com.xbleey.goldpricealert.model.GoldPriceSnapshot;
 import jakarta.mail.internet.MimeMessage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.core.io.ByteArrayResource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.stereotype.Service;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.beans.factory.annotation.Autowired;
 
-import javax.imageio.ImageIO;
-import java.awt.*;
-import java.awt.image.BufferedImage;
-import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
@@ -25,12 +22,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.Executor;
 
 @Service
 public class GoldAlertEmailService implements GoldAlertNotifier {
@@ -38,22 +35,13 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
     private static final Logger log = LoggerFactory.getLogger(GoldAlertEmailService.class);
     private static final DateTimeFormatter REPORT_TIME_FORMATTER =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-    private static final Duration CHART_WINDOW = Duration.ofMinutes(20);
-    private static final Duration CHART_EXPECTED_INTERVAL = Duration.ofSeconds(20);
-    private static final Duration CHART_GAP_THRESHOLD = CHART_EXPECTED_INTERVAL.multipliedBy(2);
-    private static final int CHART_MAX_POINTS = 60;
-    private static final int CHART_WIDTH = 900;
-    private static final int CHART_HEIGHT = 240;
-    // 预留左侧空间用于显示完整的价格刻度文本，避免被裁剪
-    private static final int CHART_LEFT_PADDING = 90;
-    private static final int CHART_RIGHT_PADDING = 36;
-    private static final int CHART_TOP_PADDING = 36;
-    private static final int CHART_BOTTOM_PADDING = 36;
-    private static final int CHART_AXIS_LABEL_HEIGHT = 60;
-    private static final int CHART_Y_TICK_COUNT = 4;
+    private static final ZoneId BEIJING_ZONE = ZoneId.of("UTC+08:00");
     private static final String MAIL_LAST_SENT_AT_KEY = "gold:alert:mail:lastSentAt";
     private static final String MAIL_LAST_SENT_LEVEL_KEY = "gold:alert:mail:lastSentLevel";
     private static final String MAIL_LAST_SENT_AT_LEVEL_PREFIX = "gold:alert:mail:lastSentAt:level:";
+    private static final String MAIL_SEND_LOCK_KEY = "gold:alert:mail:sendLock";
+    private static final Duration MAIL_LOCK_TTL = Duration.ofSeconds(30);
+    private static final Duration MIN_COOLDOWN_KEY_TTL = Duration.ofHours(24);
 
     private final JavaMailSender mailSender;
     private final GoldAlertMailProperties properties;
@@ -61,6 +49,7 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
     private final StringRedisTemplate redisTemplate;
     private final GoldAlertLevelConfigStore configStore;
     private final GoldMailRecipientService mailRecipientService;
+    private final Executor mailExecutor;
     private final Object sendLock = new Object();
     private final Map<String, Instant> lastSentAtByLevel = new HashMap<>();
     private Instant lastSentAt;
@@ -73,7 +62,8 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
             Clock clock,
             StringRedisTemplate redisTemplate,
             GoldAlertLevelConfigStore configStore,
-            GoldMailRecipientService mailRecipientService
+            GoldMailRecipientService mailRecipientService,
+            @Qualifier("mailExecutor") Executor mailExecutor
     ) {
         this.mailSender = mailSender;
         this.properties = properties;
@@ -81,6 +71,18 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
         this.redisTemplate = redisTemplate;
         this.configStore = configStore;
         this.mailRecipientService = mailRecipientService;
+        this.mailExecutor = mailExecutor == null ? Runnable::run : mailExecutor;
+    }
+
+    public GoldAlertEmailService(
+            JavaMailSender mailSender,
+            GoldAlertMailProperties properties,
+            Clock clock,
+            StringRedisTemplate redisTemplate,
+            GoldAlertLevelConfigStore configStore,
+            GoldMailRecipientService mailRecipientService
+    ) {
+        this(mailSender, properties, clock, redisTemplate, configStore, mailRecipientService, Runnable::run);
     }
 
     public GoldAlertEmailService(
@@ -89,62 +91,84 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
             Clock clock,
             GoldMailRecipientService mailRecipientService
     ) {
-        this(mailSender, properties, clock, null, null, mailRecipientService);
+        this(mailSender, properties, clock, null, null, mailRecipientService, Runnable::run);
     }
 
     @Override
     public void notifyAlert(GoldAlertMessage message) {
-        if (message == null) {
+        if (message == null || !meetsMinLevel(message)) {
             return;
         }
-        if (!shouldSend(message)) {
-            return;
-        }
-        EmailTargets targets = resolveEmailTargets();
-        if (targets == null) {
-            return;
-        }
-        EmailContent content = buildHtmlBodyContent(message);
-        sendEmail(targets, buildSubject(message), buildPlainText(message), content);
+        mailExecutor.execute(() -> deliverAlert(message));
     }
 
     public void notifyThresholdAlert(GoldThresholdAlertMessage message) {
         if (message == null) {
             return;
         }
-        EmailTargets targets = resolveEmailTargets();
-        if (targets == null) {
-            return;
-        }
-        EmailContent content = buildThresholdHtmlBodyContent(message);
-        sendEmail(targets, buildThresholdSubject(message), buildThresholdPlainText(message), content);
+        mailExecutor.execute(() -> {
+            EmailTargets targets = resolveEmailTargets();
+            if (targets == null) {
+                return;
+            }
+            String html = buildThresholdHtmlBody(message);
+            sendEmailPerRecipient(targets, buildThresholdSubject(message), buildThresholdPlainText(message), html);
+        });
     }
 
     public void notifyApiError(GoldApiErrorMessage message) {
         if (message == null) {
             return;
         }
-        EmailTargets targets = resolveEmailTargets();
-        if (targets == null) {
-            return;
-        }
-        EmailContent content = buildApiErrorHtmlBodyContent(message);
-        sendEmail(targets, buildApiErrorSubject(), buildApiErrorPlainText(message), content);
+        mailExecutor.execute(() -> {
+            EmailTargets targets = resolveEmailTargets();
+            if (targets == null) {
+                return;
+            }
+            String html = buildApiErrorHtmlBody(message);
+            sendEmailPerRecipient(targets, buildApiErrorSubject(), buildApiErrorPlainText(message), html);
+        });
     }
 
     public void notifyApiResume(GoldApiResumeMessage message) {
         if (message == null) {
             return;
         }
+        mailExecutor.execute(() -> {
+            EmailTargets targets = resolveEmailTargets();
+            if (targets == null) {
+                return;
+            }
+            String html = buildApiResumeHtmlBody(message);
+            sendEmailPerRecipient(targets, buildApiResumeSubject(), buildApiResumePlainText(message), html);
+        });
+    }
+
+    private void deliverAlert(GoldAlertMessage message) {
         EmailTargets targets = resolveEmailTargets();
         if (targets == null) {
             return;
         }
-        EmailContent content = buildApiResumeHtmlBodyContent(message);
-        sendEmail(targets, buildApiResumeSubject(), buildApiResumePlainText(message), content);
+        Instant now = message.alertTime() == null ? Instant.now(clock) : message.alertTime();
+        synchronized (sendLock) {
+            String lockToken = tryAcquireRedisSendLock();
+            try {
+                Duration cooldown = resolveCooldown(message);
+                if (!isAllowedByCooldown(message, now, cooldown)) {
+                    return;
+                }
+                String html = buildHtmlBody(message);
+                boolean sent = sendEmailPerRecipient(targets, buildSubject(message), buildPlainText(message), html);
+                if (sent) {
+                    recordSent(message.levelName(), now, cooldown);
+                }
+            } finally {
+                releaseRedisSendLock(lockToken);
+            }
+        }
     }
 
-    private boolean shouldSend(GoldAlertMessage message) {
+    private boolean meetsMinLevel(GoldAlertMessage message) {
         if (message == null || message.levelName() == null) {
             return false;
         }
@@ -156,47 +180,46 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
             log.warn("Invalid gold.alert.mail.min-level, fallback to P1", ex);
             minRank = 1;
         }
-        if (messageRank < minRank) {
-            return false;
-        }
-        return canSendWithCooldown(message);
+        return messageRank >= minRank;
     }
 
-    private boolean canSendWithCooldown(GoldAlertMessage message) {
-        Instant now = message.alertTime() == null ? Instant.now(clock) : message.alertTime();
-        synchronized (sendLock) {
-            int messageRank = message.levelRank() > 0 ? message.levelRank() : resolveLevelRank(message.levelName());
-            String currentLastLevel = resolveLastSentLevelName();
-            Instant currentLastAt = resolveLastSentAt();
-            int currentLastRank = resolveLevelRank(currentLastLevel);
-            boolean isLevelUp = currentLastLevel == null || messageRank > currentLastRank;
-            if (isLevelUp || currentLastAt == null) {
-                recordSent(message.levelName(), now);
-                return true;
-            }
-            Duration cooldown = resolveCooldown(message);
-            if (cooldown == null || cooldown.isZero() || cooldown.isNegative()) {
-                recordSent(message.levelName(), now);
-                return true;
-            }
-            Instant lastAtForLevel = resolveLastSentAtForLevel(message.levelName());
-            Instant baseline = lastAtForLevel == null ? currentLastAt : lastAtForLevel;
-            Duration elapsed = Duration.between(baseline, now);
-            if (elapsed.compareTo(cooldown) >= 0) {
-                recordSent(message.levelName(), now);
-                return true;
-            }
-            return false;
+    private boolean isAllowedByCooldown(GoldAlertMessage message, Instant now, Duration cooldown) {
+        if (cooldown == null || cooldown.isZero() || cooldown.isNegative()) {
+            return true;
         }
+        // 同等级自身的冷却时间优先受保护，避免低等级发送改写 lastSentLevel 后被高等级绕过冷却
+        Instant lastAtForLevel = resolveLastSentAtForLevel(message.levelName());
+        if (lastAtForLevel != null) {
+            Duration levelElapsed = Duration.between(lastAtForLevel, now);
+            if (levelElapsed.compareTo(cooldown) < 0) {
+                return false;
+            }
+        }
+        int messageRank = message.levelRank() > 0 ? message.levelRank() : resolveLevelRank(message.levelName());
+        String currentLastLevel = resolveLastSentLevelName();
+        Instant currentLastAt = resolveLastSentAt();
+        int currentLastRank = resolveLevelRank(currentLastLevel);
+        boolean isLevelUp = currentLastLevel == null || messageRank > currentLastRank;
+        if (isLevelUp || currentLastAt == null) {
+            return true;
+        }
+        Instant baseline = lastAtForLevel != null ? lastAtForLevel : currentLastAt;
+        Duration elapsed = Duration.between(baseline, now);
+        return elapsed.compareTo(cooldown) >= 0;
     }
 
     private Duration resolveCooldown(GoldAlertMessage message) {
         if (message == null || message.levelName() == null || configStore == null) {
             return Duration.ZERO;
         }
-        return configStore.findLevel(message.levelName())
-                .map(GoldAlertLevelConfig::cooldownDuration)
-                .orElse(Duration.ZERO);
+        try {
+            return configStore.findLevel(message.levelName())
+                    .map(GoldAlertLevelConfig::cooldownDuration)
+                    .orElse(Duration.ZERO);
+        } catch (Exception ex) {
+            log.warn("Failed to resolve cooldown for level {}, fallback to 0", message.levelName(), ex);
+            return Duration.ZERO;
+        }
     }
 
     private int resolveLevelRank(String levelName) {
@@ -215,25 +238,69 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
         }
     }
 
-    private void recordSent(String levelName, Instant now) {
+    private void recordSent(String levelName, Instant now, Duration cooldown) {
         lastSentAt = now;
         lastSentLevelName = levelName;
         if (levelName != null) {
             lastSentAtByLevel.put(levelName, now);
         }
-        // 写入 Redis，确保多实例共享冷却状态
         if (redisTemplate == null || now == null) {
             return;
         }
+        Duration keyTtl = computeKeyTtl(cooldown);
         try {
+            ValueOperations<String, String> ops = redisTemplate.opsForValue();
+            if (ops == null) {
+                return;
+            }
             String epochMillis = String.valueOf(now.toEpochMilli());
-            redisTemplate.opsForValue().set(MAIL_LAST_SENT_AT_KEY, epochMillis);
+            ops.set(MAIL_LAST_SENT_AT_KEY, epochMillis, keyTtl);
             if (levelName != null) {
-                redisTemplate.opsForValue().set(MAIL_LAST_SENT_LEVEL_KEY, levelName);
-                redisTemplate.opsForValue().set(MAIL_LAST_SENT_AT_LEVEL_PREFIX + levelName, epochMillis);
+                ops.set(MAIL_LAST_SENT_LEVEL_KEY, levelName, keyTtl);
+                ops.set(MAIL_LAST_SENT_AT_LEVEL_PREFIX + levelName, epochMillis, keyTtl);
             }
         } catch (Exception ex) {
             log.warn("Failed to persist mail cooldown state to redis", ex);
+        }
+    }
+
+    private Duration computeKeyTtl(Duration cooldown) {
+        if (cooldown == null || cooldown.isZero() || cooldown.isNegative()) {
+            return MIN_COOLDOWN_KEY_TTL;
+        }
+        Duration doubled = cooldown.multipliedBy(2);
+        return doubled.compareTo(MIN_COOLDOWN_KEY_TTL) > 0 ? doubled : MIN_COOLDOWN_KEY_TTL;
+    }
+
+    private String tryAcquireRedisSendLock() {
+        if (redisTemplate == null) {
+            return null;
+        }
+        try {
+            ValueOperations<String, String> ops = redisTemplate.opsForValue();
+            if (ops == null) {
+                return null;
+            }
+            String token = UUID.randomUUID().toString();
+            Boolean acquired = ops.setIfAbsent(MAIL_SEND_LOCK_KEY, token, MAIL_LOCK_TTL);
+            return Boolean.TRUE.equals(acquired) ? token : null;
+        } catch (Exception ex) {
+            log.debug("Could not acquire redis send lock", ex);
+            return null;
+        }
+    }
+
+    private void releaseRedisSendLock(String token) {
+        if (token == null || redisTemplate == null) {
+            return;
+        }
+        try {
+            ValueOperations<String, String> ops = redisTemplate.opsForValue();
+            if (ops != null && token.equals(ops.get(MAIL_SEND_LOCK_KEY))) {
+                redisTemplate.delete(MAIL_SEND_LOCK_KEY);
+            }
+        } catch (Exception ex) {
+            log.debug("Could not release redis send lock", ex);
         }
     }
 
@@ -250,7 +317,11 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
             return lastSentLevelName;
         }
         try {
-            String cached = redisTemplate.opsForValue().get(MAIL_LAST_SENT_LEVEL_KEY);
+            ValueOperations<String, String> ops = redisTemplate.opsForValue();
+            if (ops == null) {
+                return lastSentLevelName;
+            }
+            String cached = ops.get(MAIL_LAST_SENT_LEVEL_KEY);
             if (cached != null && !cached.isBlank()) {
                 return cached.trim();
             }
@@ -273,7 +344,11 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
 
     private Instant readInstantFromRedis(String key) {
         try {
-            String cached = redisTemplate.opsForValue().get(key);
+            ValueOperations<String, String> ops = redisTemplate.opsForValue();
+            if (ops == null) {
+                return null;
+            }
+            String cached = ops.get(key);
             if (cached == null || cached.isBlank()) {
                 return null;
             }
@@ -282,13 +357,6 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
             log.warn("Failed to read mail cooldown time from redis", ex);
             return null;
         }
-    }
-
-    public String previewHtml(GoldAlertMessage message) {
-        if (message == null) {
-            return "";
-        }
-        return buildHtmlBodyContent(message).html();
     }
 
     private EmailTargets resolveEmailTargets() {
@@ -305,39 +373,37 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
         return new EmailTargets(sender, recipients);
     }
 
-    private void sendEmail(EmailTargets targets, String subject, String plainText, EmailContent content) {
-        try {
-            MimeMessage mimeMessage = mailSender.createMimeMessage();
-            boolean hasInline = content != null && !content.inlineImages().isEmpty();
-            boolean hasHtml = content != null && content.html() != null && !content.html().isBlank();
-            // 需要发送HTML正文时必须启用multipart，避免非multipart模式下设置HTML导致异常
-            MimeMessageHelper helper = new MimeMessageHelper(mimeMessage, hasInline || hasHtml, StandardCharsets.UTF_8.name());
-            helper.setFrom(targets.sender());
-            helper.setTo(targets.recipients().toArray(new String[0]));
-            helper.setSubject(subject);
-            String htmlBody = content == null ? "" : content.html();
-            if (hasHtml) {
-                helper.setText(plainText, htmlBody);
-            } else {
-                helper.setText(plainText, false);
-            }
-            if (hasInline) {
-                for (InlineImage inlineImage : content.inlineImages()) {
-                    helper.addInline(inlineImage.contentId(),
-                            new ByteArrayResource(inlineImage.data()),
-                            inlineImage.contentType());
+    private boolean sendEmailPerRecipient(EmailTargets targets, String subject, String plainText, String htmlBody) {
+        boolean hasHtml = htmlBody != null && !htmlBody.isBlank();
+        int successCount = 0;
+        for (String recipient : targets.recipients()) {
+            try {
+                MimeMessage mimeMessage = mailSender.createMimeMessage();
+                MimeMessageHelper helper = new MimeMessageHelper(mimeMessage, hasHtml, StandardCharsets.UTF_8.name());
+                helper.setFrom(targets.sender());
+                helper.setTo(recipient);
+                helper.setSubject(subject);
+                if (hasHtml) {
+                    helper.setText(plainText, htmlBody);
+                } else {
+                    helper.setText(plainText, false);
                 }
+                mailSender.send(mimeMessage);
+                successCount++;
+            } catch (Exception ex) {
+                log.warn("Failed to send alert email to recipient {}", recipient, ex);
             }
-            mailSender.send(mimeMessage);
-        } catch (Exception ex) {
-            log.warn("Failed to send alert email", ex);
         }
+        return successCount > 0;
     }
 
     private String buildSubject(GoldAlertMessage message) {
+        if (message == null) {
+            return "Price Alert [?] - - - -";
+        }
         return "Price Alert " + resolveDirectionTag(message)
-                + " - " + message.levelName()
-                + " - " + formatPrice(message == null ? null : message.latestPrice());
+                + " - " + safeValue(message.levelName())
+                + " - " + formatPrice(message.latestPrice());
     }
 
     private String buildThresholdSubject(GoldThresholdAlertMessage message) {
@@ -377,17 +443,14 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
     private String buildPlainText(GoldAlertMessage message) {
         StringBuilder builder = new StringBuilder();
         ZoneId zone = clock.getZone();
-        ZoneId updatedAtZone = ZoneId.of("UTC+08:00");
-        builder.append("level: ").append(message.levelName()).append('\n');
+        builder.append("level: ").append(safeValue(message.levelName())).append('\n');
         builder.append("window=").append(formatDuration(message.window())).append('\n');
         builder.append("threshold=").append(formatPercent(message.thresholdPercent())).append("%").append('\n');
         builder.append("change=").append(formatPercent(message.changePercent())).append("%").append('\n');
         builder.append("price ").append(formatPrice(message.baselinePrice()))
                 .append(" -> ").append(formatPrice(message.latestPrice())).append('\n');
         builder.append("time=").append(formatInstant(message.alertTime(), zone)).append('\n');
-        builder.append("time (UTC+8)=")
-                .append(formatInstant(message.alertTime(), ZoneId.of("UTC+08:00")))
-                .append('\n');
+        builder.append("time (UTC+8)=").append(formatInstant(message.alertTime(), BEIJING_ZONE)).append('\n');
         builder.append("Generated at: ")
                 .append(formatInstant(message.alertTime(), zone))
                 .append(' ')
@@ -398,39 +461,40 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
                 .append(message.recentSnapshots() == null ? 0 : message.recentSnapshots().size())
                 .append(")")
                 .append('\n');
-        appendPlainTextTable(builder, message.recentSnapshots(), zone, updatedAtZone);
+        appendPlainTextTable(builder, message.recentSnapshots(), zone, BEIJING_ZONE);
         return builder.toString();
     }
 
     private String buildThresholdPlainText(GoldThresholdAlertMessage message) {
         StringBuilder builder = new StringBuilder();
         ZoneId zone = clock.getZone();
-        ZoneId updatedAtZone = ZoneId.of("UTC+08:00");
         builder.append("Gold Price Threshold Alert").append('\n');
         builder.append("direction=").append(formatThresholdDirection(message)).append('\n');
         builder.append("price=").append(formatPrice(message == null ? null : message.price())).append('\n');
         builder.append("time=").append(formatInstant(message == null ? null : message.alertTime(), zone)).append('\n');
         builder.append("time (UTC+8)=")
-                .append(formatInstant(message == null ? null : message.alertTime(), ZoneId.of("UTC+08:00")))
+                .append(formatInstant(message == null ? null : message.alertTime(), BEIJING_ZONE))
                 .append('\n')
                 .append('\n');
         builder.append("Recent GoldPriceSnapshot (last ")
                 .append(message == null || message.recentSnapshots() == null ? 0 : message.recentSnapshots().size())
                 .append(")")
                 .append('\n');
-        appendPlainTextTable(builder, message == null ? null : message.recentSnapshots(), zone, updatedAtZone);
+        appendPlainTextTable(builder, message == null ? null : message.recentSnapshots(), zone, BEIJING_ZONE);
         return builder.toString();
     }
 
     private String buildApiErrorPlainText(GoldApiErrorMessage message) {
         StringBuilder builder = new StringBuilder();
         ZoneId zone = clock.getZone();
+        boolean firstFailure = message.downtime() == null || message.downtime().isZero();
         builder.append("Gold Price API ERROR").append('\n');
         builder.append("time=").append(formatInstant(message.failureTime(), zone)).append('\n');
+        builder.append("time (UTC+8)=").append(formatInstant(message.failureTime(), BEIJING_ZONE)).append('\n');
         builder.append("api=").append(safeValue(message.apiUrl())).append('\n');
         builder.append("error=").append(safeValue(message.errorDetail())).append('\n');
         builder.append("downtime=").append(formatDuration(message.downtime())).append('\n');
-        builder.append("note=API 长时间未恢复").append('\n');
+        builder.append("note=").append(firstFailure ? "API 首次探测失败" : "API 连续失败未恢复").append('\n');
         return builder.toString();
     }
 
@@ -439,16 +503,17 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
         ZoneId zone = clock.getZone();
         builder.append("Gold Price API RESUME").append('\n');
         builder.append("resumeTime=").append(formatInstant(message.resumeTime(), zone)).append('\n');
+        builder.append("resumeTime (UTC+8)=").append(formatInstant(message.resumeTime(), BEIJING_ZONE)).append('\n');
         builder.append("firstFailureTime=").append(formatInstant(message.firstFailureTime(), zone)).append('\n');
+        builder.append("firstFailureTime (UTC+8)=").append(formatInstant(message.firstFailureTime(), BEIJING_ZONE)).append('\n');
         builder.append("downtime=").append(formatDuration(message.downtime())).append('\n');
         builder.append("api=").append(safeValue(message.apiUrl())).append('\n');
         return builder.toString();
     }
 
-    private EmailContent buildHtmlBodyContent(GoldAlertMessage message) {
+    private String buildHtmlBody(GoldAlertMessage message) {
         StringBuilder builder = new StringBuilder();
         ZoneId zone = clock.getZone();
-        ZoneId updatedAtZone = ZoneId.of("UTC+08:00");
         builder.append("<html><body>");
         builder.append("<h3><span style=\"color:#d32f2f;font-weight:bold;\">level: ")
                 .append(escapeHtml(message.levelName()))
@@ -466,7 +531,7 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
                 .append(escapeHtml(formatInstant(message.alertTime(), zone)))
                 .append("</h3>");
         builder.append("<h3>time (UTC+8)=")
-                .append(escapeHtml(formatInstant(message.alertTime(), ZoneId.of("UTC+08:00"))))
+                .append(escapeHtml(formatInstant(message.alertTime(), BEIJING_ZONE)))
                 .append("</h3>");
         builder.append("<p>Generated at: ")
                 .append(escapeHtml(formatInstant(message.alertTime(), zone)))
@@ -476,15 +541,14 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
         builder.append("<h3>Recent GoldPriceSnapshot (last ")
                 .append(message.recentSnapshots() == null ? 0 : message.recentSnapshots().size())
                 .append(")</h3>");
-        appendHtmlTable(builder, message.recentSnapshots(), zone, updatedAtZone);
+        appendHtmlTable(builder, message.recentSnapshots(), zone, BEIJING_ZONE);
         builder.append("</body></html>");
-        return new EmailContent(builder.toString(), List.of());
+        return builder.toString();
     }
 
-    private EmailContent buildThresholdHtmlBodyContent(GoldThresholdAlertMessage message) {
+    private String buildThresholdHtmlBody(GoldThresholdAlertMessage message) {
         StringBuilder builder = new StringBuilder();
         ZoneId zone = clock.getZone();
-        ZoneId updatedAtZone = ZoneId.of("UTC+08:00");
         builder.append("<html><body>");
         builder.append("<h2>Gold Price Threshold Alert</h2>");
         builder.append("<h3>direction=")
@@ -497,51 +561,48 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
                 .append(escapeHtml(formatInstant(message == null ? null : message.alertTime(), zone)))
                 .append("</h3>");
         builder.append("<h3>time (UTC+8)=")
-                .append(escapeHtml(formatInstant(message == null ? null : message.alertTime(), ZoneId.of("UTC+08:00"))))
+                .append(escapeHtml(formatInstant(message == null ? null : message.alertTime(), BEIJING_ZONE)))
                 .append("</h3>");
         builder.append("<h3>Recent GoldPriceSnapshot (last ")
                 .append(message == null || message.recentSnapshots() == null ? 0 : message.recentSnapshots().size())
                 .append(")</h3>");
-        appendHtmlTable(builder, message == null ? null : message.recentSnapshots(), zone, updatedAtZone);
+        appendHtmlTable(builder, message == null ? null : message.recentSnapshots(), zone, BEIJING_ZONE);
         builder.append("</body></html>");
-        return new EmailContent(builder.toString(), List.of());
+        return builder.toString();
     }
 
-    private EmailContent buildApiErrorHtmlBodyContent(GoldApiErrorMessage message) {
+    private String buildApiErrorHtmlBody(GoldApiErrorMessage message) {
         StringBuilder builder = new StringBuilder();
         ZoneId zone = clock.getZone();
+        boolean firstFailure = message.downtime() == null || message.downtime().isZero();
         builder.append("<html><body>");
         builder.append("<h2>Gold Price API ERROR</h2>");
-        builder.append("<p>time=")
-                .append(escapeHtml(formatInstant(message.failureTime(), zone)))
-                .append("</p>");
+        builder.append("<p>time=").append(escapeHtml(formatInstant(message.failureTime(), zone))).append("</p>");
+        builder.append("<p>time (UTC+8)=").append(escapeHtml(formatInstant(message.failureTime(), BEIJING_ZONE))).append("</p>");
         builder.append("<p>api=").append(escapeHtml(safeValue(message.apiUrl()))).append("</p>");
         builder.append("<p>error=").append(escapeHtml(safeValue(message.errorDetail()))).append("</p>");
         builder.append("<p><span style=\"color:#d32f2f;font-weight:bold;\">")
-                .append("已连续失败时长: ")
+                .append(firstFailure ? "状态: API 首次探测失败 (" : "已连续失败时长: ")
                 .append(escapeHtml(formatDuration(message.downtime())))
+                .append(firstFailure ? ")" : "")
                 .append("</span></p>");
         builder.append("</body></html>");
-        return new EmailContent(builder.toString(), List.of());
+        return builder.toString();
     }
 
-    private EmailContent buildApiResumeHtmlBodyContent(GoldApiResumeMessage message) {
+    private String buildApiResumeHtmlBody(GoldApiResumeMessage message) {
         StringBuilder builder = new StringBuilder();
         ZoneId zone = clock.getZone();
         builder.append("<html><body>");
         builder.append("<h2>Gold Price API RESUME</h2>");
-        builder.append("<p>resumeTime=")
-                .append(escapeHtml(formatInstant(message.resumeTime(), zone)))
-                .append("</p>");
-        builder.append("<p>firstFailureTime=")
-                .append(escapeHtml(formatInstant(message.firstFailureTime(), zone)))
-                .append("</p>");
-        builder.append("<p>downtime=")
-                .append(escapeHtml(formatDuration(message.downtime())))
-                .append("</p>");
+        builder.append("<p>resumeTime=").append(escapeHtml(formatInstant(message.resumeTime(), zone))).append("</p>");
+        builder.append("<p>resumeTime (UTC+8)=").append(escapeHtml(formatInstant(message.resumeTime(), BEIJING_ZONE))).append("</p>");
+        builder.append("<p>firstFailureTime=").append(escapeHtml(formatInstant(message.firstFailureTime(), zone))).append("</p>");
+        builder.append("<p>firstFailureTime (UTC+8)=").append(escapeHtml(formatInstant(message.firstFailureTime(), BEIJING_ZONE))).append("</p>");
+        builder.append("<p>downtime=").append(escapeHtml(formatDuration(message.downtime()))).append("</p>");
         builder.append("<p>api=").append(escapeHtml(safeValue(message.apiUrl()))).append("</p>");
         builder.append("</body></html>");
-        return new EmailContent(builder.toString(), List.of());
+        return builder.toString();
     }
 
     private void appendPlainTextTable(
@@ -617,269 +678,6 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
         builder.append("</tbody></table>");
     }
 
-    private HtmlSection buildHtmlChartSection(List<GoldPriceSnapshot> recentSnapshots, Instant anchorTime, ZoneId zone) {
-        StringBuilder builder = new StringBuilder();
-        builder.append("<h3>Gold Price Chart (20m)</h3>");
-        ChartRenderResult chartResult = buildHtmlPriceChart(recentSnapshots, anchorTime, zone);
-        builder.append(chartResult.html());
-        return new HtmlSection(builder.toString(), chartResult.inlineImages());
-    }
-
-    private ChartRenderResult buildHtmlPriceChart(List<GoldPriceSnapshot> recentSnapshots, Instant anchorTime, ZoneId zone) {
-        ChartData chartData = buildChartData(recentSnapshots, anchorTime);
-        if (chartData.points().isEmpty()) {
-            return new ChartRenderResult("<p>chart=无可用数据</p>", List.of());
-        }
-        byte[] imageBytes = renderChartImage(chartData, zone);
-        if (imageBytes.length == 0) {
-            return new ChartRenderResult("<p>chart=无可用数据</p>", List.of());
-        }
-        String contentId = "chart-" + UUID.randomUUID();
-        String builder = "<img src=\"cid:" +
-                contentId +
-                "\" width=\"" +
-                CHART_WIDTH +
-                "\" height=\"" +
-                (CHART_HEIGHT + CHART_AXIS_LABEL_HEIGHT) +
-                "\" alt=\"Gold price chart\" style=\"display:block;border:0;\"/>";
-        InlineImage inlineImage = new InlineImage(contentId, imageBytes, "image/png");
-        return new ChartRenderResult(builder, List.of(inlineImage));
-    }
-
-    private String buildPlainTextChart(List<GoldPriceSnapshot> recentSnapshots, Instant anchorTime) {
-        ChartData chartData = buildChartData(recentSnapshots, anchorTime);
-        if (chartData.points().isEmpty()) {
-            return "chart=无可用数据\n";
-        }
-        char[] sparkline = new char[CHART_MAX_POINTS];
-        for (int i = 0; i < sparkline.length; i++) {
-            sparkline[i] = ' ';
-        }
-        for (List<ChartPoint> segment : chartData.points()) {
-            for (ChartPoint point : segment) {
-                if (point.index() >= 0 && point.index() < sparkline.length) {
-                    sparkline[point.index()] = '*';
-                }
-            }
-        }
-        String builder = '[' + new String(sparkline) + ']' + '\n' +
-                "轴: -20m -15m -10m -5m 0" + '\n' +
-                "价格: " + formatPrice(chartData.minPrice()) +
-                " ~ " + formatPrice(chartData.maxPrice()) +
-                '\n';
-        return builder;
-    }
-
-    private ChartData buildChartData(List<GoldPriceSnapshot> recentSnapshots, Instant anchorTime) {
-        if (recentSnapshots == null || recentSnapshots.isEmpty()) {
-            return new ChartData(List.of(), BigDecimal.ZERO, BigDecimal.ZERO, anchorTime, List.of());
-        }
-        Instant effectiveAnchor = anchorTime == null ? recentSnapshots.getFirst().fetchedAt() : anchorTime;
-        Instant windowStart = effectiveAnchor.minus(CHART_WINDOW);
-        List<GoldPriceSnapshot> ordered = recentSnapshots.stream()
-                .filter(Objects::nonNull)
-                .filter(snapshot -> snapshot.fetchedAt() != null)
-                .filter(snapshot -> !snapshot.fetchedAt().isAfter(effectiveAnchor))
-                .filter(snapshot -> !snapshot.fetchedAt().isBefore(windowStart))
-                .sorted((a, b) -> a.fetchedAt().compareTo(b.fetchedAt()))
-                .toList();
-        if (ordered.isEmpty()) {
-            return new ChartData(List.of(), BigDecimal.ZERO, BigDecimal.ZERO, effectiveAnchor, List.of());
-        }
-        BigDecimal minPrice = null;
-        BigDecimal maxPrice = null;
-        for (GoldPriceSnapshot snapshot : ordered) {
-            BigDecimal price = snapshot.getPrice();
-            if (price == null) {
-                continue;
-            }
-            if (minPrice == null || price.compareTo(minPrice) < 0) {
-                minPrice = price;
-            }
-            if (maxPrice == null || price.compareTo(maxPrice) > 0) {
-                maxPrice = price;
-            }
-        }
-        if (minPrice == null || maxPrice == null) {
-            return new ChartData(List.of(), BigDecimal.ZERO, BigDecimal.ZERO, effectiveAnchor, List.of());
-        }
-        if (minPrice.compareTo(maxPrice) == 0) {
-            minPrice = minPrice.subtract(BigDecimal.ONE);
-            maxPrice = maxPrice.add(BigDecimal.ONE);
-        }
-        List<List<ChartPoint>> segments = new java.util.ArrayList<>();
-        List<ChartPoint> current = new java.util.ArrayList<>();
-        Instant previousTime = null;
-        for (GoldPriceSnapshot snapshot : ordered) {
-            BigDecimal price = snapshot.getPrice();
-            if (price == null) {
-                continue;
-            }
-            Instant fetchedAt = snapshot.fetchedAt();
-            if (previousTime != null) {
-                Duration gap = Duration.between(previousTime, fetchedAt);
-                if (gap.compareTo(CHART_GAP_THRESHOLD) > 0) {
-                    if (!current.isEmpty()) {
-                        segments.add(List.copyOf(current));
-                        current = new java.util.ArrayList<>();
-                    }
-                }
-            }
-            double ratio = (double) Duration.between(windowStart, fetchedAt).toMillis()
-                    / (double) CHART_WINDOW.toMillis();
-            int x = (int) Math.round(CHART_LEFT_PADDING + ratio * (CHART_WIDTH - CHART_LEFT_PADDING - CHART_RIGHT_PADDING));
-            double priceRatio = price.subtract(minPrice).doubleValue()
-                    / maxPrice.subtract(minPrice).doubleValue();
-            int y = (int) Math.round(CHART_HEIGHT - CHART_BOTTOM_PADDING
-                    - priceRatio * (CHART_HEIGHT - CHART_TOP_PADDING - CHART_BOTTOM_PADDING));
-            int index = (int) Math.round(ratio * (CHART_MAX_POINTS - 1));
-            current.add(new ChartPoint(x, y, index));
-            previousTime = fetchedAt;
-        }
-        if (!current.isEmpty()) {
-            segments.add(List.copyOf(current));
-        }
-        List<BigDecimal> yTicks = buildChartTicks(minPrice, maxPrice);
-        return new ChartData(segments, minPrice, maxPrice, effectiveAnchor, yTicks);
-    }
-
-    private List<BigDecimal> buildChartTicks(BigDecimal minPrice, BigDecimal maxPrice) {
-        if (minPrice == null || maxPrice == null) {
-            return List.of();
-        }
-        BigDecimal range = maxPrice.subtract(minPrice);
-        if (range.compareTo(BigDecimal.ZERO) <= 0) {
-            return List.of();
-        }
-        List<BigDecimal> ticks = new ArrayList<>();
-        for (int i = 1; i <= CHART_Y_TICK_COUNT; i++) {
-            BigDecimal ratio = BigDecimal.valueOf(i).divide(BigDecimal.valueOf(CHART_Y_TICK_COUNT + 1L), 8, RoundingMode.HALF_UP);
-            ticks.add(minPrice.add(range.multiply(ratio)));
-        }
-        return List.copyOf(ticks);
-    }
-
-    private byte[] renderChartImage(ChartData chartData, ZoneId zone) {
-        int imageHeight = CHART_HEIGHT + CHART_AXIS_LABEL_HEIGHT;
-        BufferedImage image = new BufferedImage(CHART_WIDTH, imageHeight, BufferedImage.TYPE_INT_ARGB);
-        Graphics2D graphics = image.createGraphics();
-        try {
-            graphics.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            graphics.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-            graphics.setColor(Color.WHITE);
-            graphics.fillRect(0, 0, CHART_WIDTH, imageHeight);
-
-            int chartWidth = CHART_WIDTH - CHART_LEFT_PADDING - CHART_RIGHT_PADDING;
-            int chartHeight = CHART_HEIGHT - CHART_TOP_PADDING - CHART_BOTTOM_PADDING;
-            graphics.setColor(new Color(0xFA, 0xFA, 0xFA));
-            graphics.fillRect(CHART_LEFT_PADDING, CHART_TOP_PADDING, chartWidth, chartHeight);
-            graphics.setColor(new Color(0xE0, 0xE0, 0xE0));
-            graphics.drawRect(CHART_LEFT_PADDING, CHART_TOP_PADDING, chartWidth, chartHeight);
-
-            drawChartYAxisTicks(graphics, chartData);
-            drawChartXAxisLabels(graphics);
-            drawChartHighLowLabels(graphics, chartData, zone);
-            drawChartSeries(graphics, chartData);
-        } finally {
-            graphics.dispose();
-        }
-        return writePng(image);
-    }
-
-    private void drawChartYAxisTicks(Graphics2D graphics, ChartData chartData) {
-        if (chartData.yTicks().isEmpty()) {
-            return;
-        }
-        graphics.setFont(new Font("SansSerif", Font.PLAIN, 14));
-        FontMetrics metrics = graphics.getFontMetrics();
-        int chartHeight = CHART_HEIGHT - CHART_TOP_PADDING - CHART_BOTTOM_PADDING;
-        for (BigDecimal tick : chartData.yTicks()) {
-            double ratio = tick.subtract(chartData.minPrice()).doubleValue()
-                    / chartData.maxPrice().subtract(chartData.minPrice()).doubleValue();
-            int y = (int) Math.round(CHART_HEIGHT - CHART_BOTTOM_PADDING - ratio * chartHeight);
-            graphics.setColor(new Color(0xEEEEEE));
-            graphics.drawLine(CHART_LEFT_PADDING, y, CHART_WIDTH - CHART_RIGHT_PADDING, y);
-            String label = formatAxisPrice(tick);
-            int labelWidth = metrics.stringWidth(label);
-            graphics.setColor(new Color(0x616161));
-            int labelX = Math.max(0, CHART_LEFT_PADDING - 10 - labelWidth);
-            graphics.drawString(label, labelX, y + metrics.getAscent() / 2);
-        }
-    }
-
-    private void drawChartXAxisLabels(Graphics2D graphics) {
-        graphics.setFont(new Font("SansSerif", Font.PLAIN, 14));
-        int baseY = CHART_HEIGHT + 30;
-        int[] minutes = new int[]{-20, -15, -10, -5, 0};
-        for (int minute : minutes) {
-            double ratio = (minute + 20) / 20.0;
-            int x = (int) Math.round(CHART_LEFT_PADDING + ratio * (CHART_WIDTH - CHART_LEFT_PADDING - CHART_RIGHT_PADDING));
-            graphics.setColor(new Color(0x616161));
-            String label = minute + "m";
-            FontMetrics metrics = graphics.getFontMetrics();
-            int labelWidth = metrics.stringWidth(label);
-            graphics.drawString(label, x - labelWidth / 2, baseY);
-        }
-    }
-
-    private void drawChartHighLowLabels(Graphics2D graphics, ChartData chartData, ZoneId zone) {
-        graphics.setFont(new Font("SansSerif", Font.PLAIN, 14));
-        graphics.setColor(new Color(0x616161));
-        String highLabel = "High " + formatPrice(chartData.maxPrice());
-        String lowLabel = "Low " + formatPrice(chartData.minPrice());
-        graphics.drawString(highLabel, CHART_LEFT_PADDING, CHART_TOP_PADDING - 10);
-        graphics.drawString(lowLabel, CHART_LEFT_PADDING, CHART_HEIGHT - CHART_BOTTOM_PADDING + 20);
-        if (chartData.anchorTime() != null) {
-            String anchor = "As of " + formatInstant(chartData.anchorTime(), zone);
-            FontMetrics metrics = graphics.getFontMetrics();
-            int textWidth = metrics.stringWidth(anchor);
-            graphics.drawString(anchor, CHART_WIDTH - CHART_RIGHT_PADDING - textWidth, CHART_TOP_PADDING - 10);
-        }
-    }
-
-    private void drawChartSeries(Graphics2D graphics, ChartData chartData) {
-        graphics.setColor(new Color(0x1976D2));
-        graphics.setStroke(new BasicStroke(2f));
-        for (List<ChartPoint> segment : chartData.points()) {
-            if (segment.size() < 2) {
-                if (!segment.isEmpty()) {
-                    ChartPoint point = segment.getFirst();
-                    graphics.fillOval(point.x() - 3, point.y() - 3, 6, 6);
-                }
-                continue;
-            }
-            ChartPoint previous = null;
-            for (ChartPoint point : segment) {
-                if (previous != null) {
-                    graphics.drawLine(previous.x(), previous.y(), point.x(), point.y());
-                }
-                previous = point;
-            }
-        }
-    }
-
-    private byte[] writePng(BufferedImage image) {
-        try (ByteArrayOutputStream outputStream = new ByteArrayOutputStream()) {
-            ImageIO.write(image, "png", outputStream);
-            return outputStream.toByteArray();
-        } catch (Exception ex) {
-            log.warn("Failed to render chart image", ex);
-            return new byte[0];
-        }
-    }
-
-    private record ChartPoint(int x, int y, int index) {
-    }
-
-    private record ChartData(
-            List<List<ChartPoint>> points,
-            BigDecimal minPrice,
-            BigDecimal maxPrice,
-            Instant anchorTime,
-            List<BigDecimal> yTicks
-    ) {
-    }
-
     private String formatInstant(Instant instant, ZoneId zone) {
         if (instant == null) {
             return "-";
@@ -896,14 +694,6 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
 
     private String formatPrice(BigDecimal price) {
         return price == null ? "-" : price.toPlainString();
-    }
-
-    // y轴刻度统一保留两位小数，避免刻度文本过长影响布局
-    private String formatAxisPrice(BigDecimal price) {
-        if (price == null) {
-            return "-";
-        }
-        return price.setScale(2, RoundingMode.HALF_UP).toPlainString();
     }
 
     private String formatThresholdDirection(GoldThresholdAlertMessage message) {
@@ -932,11 +722,34 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
         if (value == null) {
             return "-";
         }
-        return value.setScale(4, java.math.RoundingMode.HALF_UP).toPlainString();
+        return value.setScale(4, RoundingMode.HALF_UP).toPlainString();
     }
 
-    private String formatDuration(java.time.Duration duration) {
-        return duration == null ? "-" : duration.toString();
+    static String formatDuration(Duration duration) {
+        if (duration == null) {
+            return "-";
+        }
+        long totalSeconds = Math.max(0L, duration.getSeconds());
+        long hours = totalSeconds / 3600;
+        long minutes = (totalSeconds % 3600) / 60;
+        long seconds = totalSeconds % 60;
+        StringBuilder sb = new StringBuilder();
+        if (hours > 0) {
+            sb.append(hours).append("h");
+        }
+        if (minutes > 0) {
+            if (!sb.isEmpty()) {
+                sb.append(' ');
+            }
+            sb.append(minutes).append("m");
+        }
+        if (seconds > 0 || sb.isEmpty()) {
+            if (!sb.isEmpty()) {
+                sb.append(' ');
+            }
+            sb.append(seconds).append("s");
+        }
+        return sb.toString();
     }
 
     private String normalize(String value) {
@@ -960,17 +773,4 @@ public class GoldAlertEmailService implements GoldAlertNotifier {
 
     private record EmailTargets(String sender, List<String> recipients) {
     }
-
-    private record InlineImage(String contentId, byte[] data, String contentType) {
-    }
-
-    private record EmailContent(String html, List<InlineImage> inlineImages) {
-    }
-
-    private record ChartRenderResult(String html, List<InlineImage> inlineImages) {
-    }
-
-    private record HtmlSection(String html, List<InlineImage> inlineImages) {
-    }
-
 }

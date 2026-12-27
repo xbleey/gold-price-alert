@@ -1,45 +1,53 @@
 package com.xbleey.goldpricealert;
 
 import com.xbleey.goldpricealert.model.GoldApiResponse;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
-import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.springframework.web.client.RestClient;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
-import java.net.URI;
 
-@Tag("manual")
+import static org.assertj.core.api.Assertions.assertThat;
+
 class GoldApiResponseIntegrationTest {
 
     @Test
     void shouldFetchAndMapGoldApiResponse() throws IOException {
-        MockWebServer server = new MockWebServer();
-        server.start();
-        try {
+        try (MockWebServer server = new MockWebServer()) {
+            server.start();
             server.enqueue(new MockResponse()
                     .setResponseCode(200)
                     .addHeader("Content-Type", "application/json")
                     .setBody("""
                             {"name":"gold","price":1934.56,"symbol":"XAU","updatedAt":"2026-01-05T11:59:00Z","updatedAtReadable":"2026-01-05 11:59:00"}
                             """));
-            RestClient restClient = RestClient.builder().build();
-            GoldApiResponse response = restClient.get()
-                    .uri(URI.create(server.url("/price/XAU").toString()))
-                    .retrieve()
-                    .body(GoldApiResponse.class);
+            OkHttpClient client = new OkHttpClient();
+            ObjectMapper objectMapper = JsonMapper.builder().build();
+            Request request = new Request.Builder()
+                    .url(server.url("/price/XAU"))
+                    .get()
+                    .build();
 
-            Assertions.assertNotNull(response, "response should not be null");
-            Assertions.assertNotNull(response.name(), "name should not be null");
-            Assertions.assertFalse(response.name().isBlank(), "name should not be blank");
-            Assertions.assertEquals("XAU", response.symbol(), "symbol should be XAU");
-            Assertions.assertTrue(response.price().doubleValue() > 0.0, "price should be positive");
-            Assertions.assertNotNull(response.updatedAt(), "updatedAt should not be null");
-            Assertions.assertNotNull(response.updatedAtReadable(), "updatedAtReadable should not be null");
-        } finally {
-            server.shutdown();
+            try (Response httpResponse = client.newCall(request).execute()) {
+                assertThat(httpResponse.isSuccessful()).isTrue();
+                assertThat(httpResponse.body()).isNotNull();
+                GoldApiResponse response = objectMapper.readValue(
+                        httpResponse.body().byteStream(),
+                        GoldApiResponse.class
+                );
+
+                assertThat(response).isNotNull();
+                assertThat(response.name()).isEqualTo("gold");
+                assertThat(response.symbol()).isEqualTo("XAU");
+                assertThat(response.price()).isEqualByComparingTo("1934.56");
+                assertThat(response.updatedAt()).isNotNull();
+                assertThat(response.updatedAtReadable()).isEqualTo("2026-01-05 11:59:00");
+            }
         }
     }
 }

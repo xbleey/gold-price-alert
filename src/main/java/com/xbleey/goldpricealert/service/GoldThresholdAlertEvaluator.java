@@ -8,6 +8,7 @@ import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 @Service
@@ -30,7 +31,7 @@ public class GoldThresholdAlertEvaluator {
     }
 
     public boolean evaluate(GoldPriceSnapshot latest) {
-        if (latest == null) {
+        if (latest == null || latest.price() == null || latest.price().compareTo(BigDecimal.ZERO) <= 0) {
             return false;
         }
         Optional<BigDecimal> thresholdOpt = thresholdStore.getThreshold();
@@ -41,11 +42,10 @@ public class GoldThresholdAlertEvaluator {
         if (threshold.compareTo(BigDecimal.ZERO) <= 0) {
             return false;
         }
-        List<GoldPriceSnapshot> recent = history.getRecent(2);
-        if (recent.size() < 2) {
+        GoldPriceSnapshot previous = findPreviousSnapshot(latest);
+        if (previous == null) {
             return false;
         }
-        GoldPriceSnapshot previous = recent.get(1);
         GoldThresholdDirection direction = resolveDirection(previous, latest, threshold);
         if (direction == null) {
             return false;
@@ -68,19 +68,44 @@ public class GoldThresholdAlertEvaluator {
         return true;
     }
 
+    private GoldPriceSnapshot findPreviousSnapshot(GoldPriceSnapshot latest) {
+        List<GoldPriceSnapshot> recent = history.getRecent(5);
+        for (GoldPriceSnapshot candidate : recent) {
+            if (candidate == null || candidate.price() == null) {
+                continue;
+            }
+            if (candidate == latest) {
+                continue;
+            }
+            if (latest.getId() != null && Objects.equals(latest.getId(), candidate.getId())) {
+                continue;
+            }
+            if (latest.fetchedAt() != null && candidate.fetchedAt() != null
+                    && candidate.fetchedAt().isAfter(latest.fetchedAt())) {
+                continue;
+            }
+            if (latest.getId() == null && latest.fetchedAt() != null
+                    && Objects.equals(latest.fetchedAt(), candidate.fetchedAt())
+                    && latest.price().compareTo(candidate.price()) == 0) {
+                continue;
+            }
+            return candidate;
+        }
+        return null;
+    }
+
     private GoldThresholdDirection resolveDirection(
             GoldPriceSnapshot previous,
             GoldPriceSnapshot latest,
             BigDecimal threshold
     ) {
-        if (previous == null || latest == null || threshold == null) {
+        if (previous == null || latest == null || threshold == null
+                || previous.price() == null || latest.price() == null) {
             return null;
         }
-        BigDecimal previousPrice = previous.price();
-        BigDecimal latestPrice = latest.price();
-        int prevCmp = previousPrice.compareTo(threshold);
-        int latestCmp = latestPrice.compareTo(threshold);
-        if (prevCmp >= 0 && latestCmp < 0) {
+        int prevCmp = previous.price().compareTo(threshold);
+        int latestCmp = latest.price().compareTo(threshold);
+        if (prevCmp > 0 && latestCmp <= 0) {
             return GoldThresholdDirection.DOWN;
         }
         if (prevCmp < 0 && latestCmp >= 0) {

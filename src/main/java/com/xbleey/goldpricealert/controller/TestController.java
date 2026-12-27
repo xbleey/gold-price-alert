@@ -1,13 +1,14 @@
 package com.xbleey.goldpricealert.controller;
 
-import com.xbleey.goldpricealert.service.GoldAlertLevelConfig;
-import com.xbleey.goldpricealert.service.GoldAlertLevelConfigStore;
 import com.xbleey.goldpricealert.model.GoldPriceSnapshot;
 import com.xbleey.goldpricealert.service.GoldAlertEmailService;
+import com.xbleey.goldpricealert.service.GoldAlertLevelConfig;
+import com.xbleey.goldpricealert.service.GoldAlertLevelConfigStore;
 import com.xbleey.goldpricealert.service.GoldAlertMessage;
 import com.xbleey.goldpricealert.service.GoldMailRecipientService;
 import com.xbleey.goldpricealert.service.GoldPriceHistory;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -20,7 +21,9 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/test")
@@ -52,16 +55,20 @@ public class TestController {
     }
 
     @PostMapping("/email")
-    public String sendTestEmail() {
+    public ResponseEntity<Map<String, Object>> sendTestEmail() {
         if (recipientService.listEnabledEmails().isEmpty()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "recipients not configured");
         }
         List<GoldPriceSnapshot> snapshots = history.getRecent(60);
         if (snapshots.isEmpty()) {
-            return "No snapshots found in database. Fetch prices first.";
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(Map.of(
+                    "status", "no_snapshots",
+                    "message", "No snapshots found in database. Fetch prices first."
+            ));
         }
-        GoldPriceSnapshot baseline = snapshots.getFirst();
-        GoldPriceSnapshot latest = snapshots.getLast();
+        // history.getRecent() 返回按时间倒序（最新在前），因此 first 为最新、last 为基准
+        GoldPriceSnapshot latest = snapshots.getFirst();
+        GoldPriceSnapshot baseline = snapshots.getLast();
         BigDecimal baselinePrice = baseline.price();
         BigDecimal latestPrice = latest.price();
         BigDecimal changePercent = computeChangePercent(baselinePrice, latestPrice);
@@ -86,7 +93,16 @@ public class TestController {
                 snapshots
         );
         emailService.notifyAlert(message);
-        return "Triggered test email send with " + snapshots.size() + " snapshots.";
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("status", "ok");
+        body.put("message", "Triggered test email send with " + snapshots.size() + " snapshots.");
+        body.put("snapshotCount", snapshots.size());
+        body.put("level", level.levelName());
+        body.put("baselinePrice", baselinePrice);
+        body.put("latestPrice", latestPrice);
+        body.put("changePercent", changePercent);
+        return ResponseEntity.ok(body);
     }
 
     private GoldAlertLevelConfig resolveTestLevel() {
@@ -112,10 +128,8 @@ public class TestController {
         if (baselineTime == null || latestTime == null) {
             return Duration.ZERO;
         }
-        if (latestTime.isBefore(baselineTime)) {
-            return Duration.between(latestTime, baselineTime);
-        }
-        return Duration.between(baselineTime, latestTime);
+        Duration between = Duration.between(baselineTime, latestTime);
+        return between.isNegative() ? between.negated() : between;
     }
 
     private String formatInstant(Instant instant) {

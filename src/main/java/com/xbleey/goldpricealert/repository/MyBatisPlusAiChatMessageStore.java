@@ -46,4 +46,14 @@ public class MyBatisPlusAiChatMessageStore implements AiChatMessageStore {
                 .orderByAsc(AiChatMessage::getId);
         return mapper.selectPage(page, wrapper);
     }
+
+    @Override
+    public int deleteBySessionId(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return 0;
+        }
+        LambdaQueryWrapper<AiChatMessage> wrapper = new LambdaQueryWrapper<>();
+        wrapper.eq(AiChatMessage::getSessionId, sessionId.trim());
+        return mapper.delete(wrapper);
+    }
 }

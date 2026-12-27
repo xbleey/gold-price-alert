@@ -3,16 +3,22 @@ package com.xbleey.goldpricealert.controller;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.xbleey.goldpricealert.model.AiChatMessage;
 import com.xbleey.goldpricealert.model.AiChatSession;
+import com.xbleey.goldpricealert.model.AppUser;
+import com.xbleey.goldpricealert.repository.AppUserStore;
 import com.xbleey.goldpricealert.service.AiChatException;
 import com.xbleey.goldpricealert.service.AiChatService;
+import com.xbleey.goldpricealert.service.AuthenticatedUser;
+import com.xbleey.goldpricealert.service.DatabaseUserDetailsService;
 import com.xbleey.goldpricealert.service.DeepSeekChatClient;
-import org.springframework.http.HttpStatus;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -23,16 +29,22 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.NoSuchElementException;
 
 @RestController
 @RequestMapping("/ai/chat")
 public class AiChatController {
 
     private final AiChatService aiChatService;
+    private final AppUserStore userStore;
+
+    @Autowired
+    public AiChatController(AiChatService aiChatService, AppUserStore userStore) {
+        this.aiChatService = aiChatService;
+        this.userStore = userStore;
+    }
 
     public AiChatController(AiChatService aiChatService) {
-        this.aiChatService = aiChatService;
+        this(aiChatService, null);
     }
 
     @PostMapping
@@ -41,22 +53,20 @@ public class AiChatController {
             Authentication authentication
     ) {
         if (request == null) {
-            return badRequest("request body must not be null");
+            return ApiResponses.badRequest("request body must not be null");
         }
         try {
-            String username = authenticatedUsername(authentication);
+            Long userId = authenticatedUserId(authentication);
             if (Boolean.TRUE.equals(request.stream())) {
-                SseEmitter emitter = aiChatService.streamChat(username, request.sessionId(), request.message());
+                SseEmitter emitter = aiChatService.streamChat(userId, request.sessionId(), request.message());
                 return ResponseEntity.ok()
                         .contentType(MediaType.TEXT_EVENT_STREAM)
                         .body(emitter);
             }
-            AiChatService.ChatResponse response = aiChatService.chat(username, request.sessionId(), request.message());
+            AiChatService.ChatResponse response = aiChatService.chat(userId, request.sessionId(), request.message());
             return ResponseEntity.ok(chatResponseBody(response));
         } catch (AiChatException ex) {
-            return response(ex.httpStatus(), ex.statusCode(), ex.getMessage());
-        } catch (NoSuchElementException ex) {
-            return notFound(ex.getMessage());
+            return ApiResponses.error(ex.httpStatus(), ex.statusCode(), ex.getMessage());
         }
     }
 
@@ -67,7 +77,7 @@ public class AiChatController {
             Authentication authentication
     ) {
         try {
-            Page<AiChatSession> page = aiChatService.listSessions(authenticatedUsername(authentication), pageNum, pageSize);
+            Page<AiChatSession> page = aiChatService.listSessions(authenticatedUserId(authentication), pageNum, pageSize);
             List<SessionResponse> records = page.getRecords().stream()
                     .map(this::toSessionResponse)
                     .toList();
@@ -79,7 +89,47 @@ public class AiChatController {
                     "records", records
             ));
         } catch (AiChatException ex) {
-            return response(ex.httpStatus(), ex.statusCode(), ex.getMessage());
+            return ApiResponses.error(ex.httpStatus(), ex.statusCode(), ex.getMessage());
+        }
+    }
+
+    @PutMapping("/sessions/{sessionId}")
+    public ResponseEntity<Map<String, Object>> renameSession(
+            @PathVariable("sessionId") String sessionId,
+            @RequestBody(required = false) SessionRenameRequest request,
+            Authentication authentication
+    ) {
+        if (request == null) {
+            return ApiResponses.badRequest("request body must not be null");
+        }
+        try {
+            AiChatSession updated = aiChatService.renameSession(
+                    authenticatedUserId(authentication),
+                    sessionId,
+                    request.title()
+            );
+            return ResponseEntity.ok(Map.of(
+                    "status", "updated",
+                    "record", toSessionResponse(updated)
+            ));
+        } catch (AiChatException ex) {
+            return ApiResponses.error(ex.httpStatus(), ex.statusCode(), ex.getMessage());
+        }
+    }
+
+    @DeleteMapping("/sessions/{sessionId}")
+    public ResponseEntity<Map<String, Object>> deleteSession(
+            @PathVariable("sessionId") String sessionId,
+            Authentication authentication
+    ) {
+        try {
+            aiChatService.deleteSession(authenticatedUserId(authentication), sessionId);
+            return ResponseEntity.ok(Map.of(
+                    "status", "deleted",
+                    "sessionId", sessionId.trim()
+            ));
+        } catch (AiChatException ex) {
+            return ApiResponses.error(ex.httpStatus(), ex.statusCode(), ex.getMessage());
         }
     }
 
@@ -92,7 +142,7 @@ public class AiChatController {
     ) {
         try {
             Page<AiChatMessage> page = aiChatService.listMessages(
-                    authenticatedUsername(authentication),
+                    authenticatedUserId(authentication),
                     sessionId,
                     pageNum,
                     pageSize
@@ -108,17 +158,27 @@ public class AiChatController {
                     "records", records
             ));
         } catch (AiChatException ex) {
-            return response(ex.httpStatus(), ex.statusCode(), ex.getMessage());
-        } catch (NoSuchElementException ex) {
-            return notFound(ex.getMessage());
+            return ApiResponses.error(ex.httpStatus(), ex.statusCode(), ex.getMessage());
         }
     }
 
-    private String authenticatedUsername(Authentication authentication) {
-        if (authentication == null || !authentication.isAuthenticated() || authentication.getName() == null) {
+    private Long authenticatedUserId(Authentication authentication) {
+        if (authentication == null || !authentication.isAuthenticated()) {
             throw AiChatException.badRequest("authenticated user is required");
         }
-        return authentication.getName();
+        Object principal = authentication.getPrincipal();
+        if (principal instanceof AuthenticatedUser user && user.userId() != null) {
+            return user.userId();
+        }
+        if (principal instanceof DatabaseUserDetailsService.AppUserDetails userDetails && userDetails.getUserId() != null) {
+            return userDetails.getUserId();
+        }
+        if (userStore != null && authentication.getName() != null) {
+            return userStore.findByUsername(authentication.getName())
+                    .map(AppUser::getId)
+                    .orElseThrow(() -> AiChatException.badRequest("authenticated user not found"));
+        }
+        throw AiChatException.badRequest("authenticated userId is required");
     }
 
     private SessionResponse toSessionResponse(AiChatSession session) {
@@ -166,22 +226,10 @@ public class AiChatController {
         return body;
     }
 
-    private ResponseEntity<Map<String, Object>> badRequest(String message) {
-        return response(HttpStatus.BAD_REQUEST, "bad_request", message);
-    }
-
-    private ResponseEntity<Map<String, Object>> notFound(String message) {
-        return response(HttpStatus.NOT_FOUND, "not_found", message);
-    }
-
-    private ResponseEntity<Map<String, Object>> response(HttpStatus status, String code, String message) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("status", code);
-        body.put("message", message);
-        return ResponseEntity.status(status).body(body);
-    }
-
     public record ChatRequest(String sessionId, String message, Boolean stream) {
+    }
+
+    public record SessionRenameRequest(String title) {
     }
 
     public record SessionResponse(String sessionId, String title, Instant createdAt, Instant updatedAt) {

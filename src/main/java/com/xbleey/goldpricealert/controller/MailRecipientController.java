@@ -13,7 +13,6 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -46,9 +45,9 @@ public class MailRecipientController {
                     "record", record
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
         } catch (NoSuchElementException ex) {
-            return notFound(ex.getMessage());
+            return ApiResponses.notFound(ex.getMessage());
         }
     }
 
@@ -57,7 +56,7 @@ public class MailRecipientController {
             @RequestBody(required = false) MailRecipientUpsertRequest request
     ) {
         if (request == null) {
-            return badRequest("request body must not be null");
+            return ApiResponses.badRequest("request body must not be null");
         }
         try {
             GoldMailRecipient created = recipientService.create(request.email(), request.enabled());
@@ -66,7 +65,7 @@ public class MailRecipientController {
                     "record", created
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
         }
     }
 
@@ -76,7 +75,7 @@ public class MailRecipientController {
             @RequestBody(required = false) MailRecipientUpsertRequest request
     ) {
         if (request == null) {
-            return badRequest("request body must not be null");
+            return ApiResponses.badRequest("request body must not be null");
         }
         try {
             GoldMailRecipient updated = recipientService.update(id, request.email(), request.enabled());
@@ -85,9 +84,9 @@ public class MailRecipientController {
                     "record", updated
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
         } catch (NoSuchElementException ex) {
-            return notFound(ex.getMessage());
+            return ApiResponses.notFound(ex.getMessage());
         }
     }
 
@@ -96,30 +95,15 @@ public class MailRecipientController {
         try {
             boolean deleted = recipientService.delete(id);
             if (!deleted) {
-                return notFound("recipient not found: id=" + id);
+                return ApiResponses.notFound("recipient not found: id=" + id);
             }
             return ResponseEntity.ok(Map.of(
                     "status", "deleted",
                     "id", id
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
         }
-    }
-
-    private ResponseEntity<Map<String, Object>> badRequest(String message) {
-        return response(HttpStatus.BAD_REQUEST, "bad_request", message);
-    }
-
-    private ResponseEntity<Map<String, Object>> notFound(String message) {
-        return response(HttpStatus.NOT_FOUND, "not_found", message);
-    }
-
-    private ResponseEntity<Map<String, Object>> response(HttpStatus status, String code, String message) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("status", code);
-        body.put("message", message);
-        return ResponseEntity.status(status).body(body);
     }
 
     public record MailRecipientUpsertRequest(String email, Boolean enabled) {

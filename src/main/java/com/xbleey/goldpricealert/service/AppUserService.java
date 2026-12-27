@@ -2,6 +2,7 @@ package com.xbleey.goldpricealert.service;
 
 import com.xbleey.goldpricealert.model.AppUser;
 import com.xbleey.goldpricealert.repository.AppUserStore;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -12,6 +13,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -20,17 +22,29 @@ public class AppUserService {
 
     private static final Pattern USERNAME_PATTERN = Pattern.compile("^[a-z0-9._-]{3,64}$");
     private static final Set<String> ALLOWED_ROLES = Set.of("ADMIN", "USER");
-    private static final int PASSWORD_MIN_LENGTH = 4;
+    private static final int PASSWORD_MIN_LENGTH = 8;
     private static final int PASSWORD_MAX_LENGTH = 128;
 
     private final AppUserStore userStore;
     private final PasswordEncoder passwordEncoder;
     private final Clock clock;
+    private final AuthSessionService authSessionService;
 
-    public AppUserService(AppUserStore userStore, PasswordEncoder passwordEncoder, Clock clock) {
+    @Autowired
+    public AppUserService(
+            AppUserStore userStore,
+            PasswordEncoder passwordEncoder,
+            Clock clock,
+            AuthSessionService authSessionService
+    ) {
         this.userStore = userStore;
         this.passwordEncoder = passwordEncoder;
         this.clock = clock;
+        this.authSessionService = authSessionService;
+    }
+
+    public AppUserService(AppUserStore userStore, PasswordEncoder passwordEncoder, Clock clock) {
+        this(userStore, passwordEncoder, clock, null);
     }
 
     public List<AppUser> listUsers() {
@@ -66,6 +80,17 @@ public class AppUserService {
     }
 
     public AppUser update(Long id, String username, String rawPassword, String role, Boolean enabled) {
+        return update(id, username, rawPassword, role, enabled, null);
+    }
+
+    public AppUser update(
+            Long id,
+            String username,
+            String rawPassword,
+            String role,
+            Boolean enabled,
+            String operatorUsername
+    ) {
         validateId(id);
         if (username == null && rawPassword == null && role == null && enabled == null) {
             throw new IllegalArgumentException("at least one field (username/password/role/enabled) must be provided");
@@ -74,34 +99,105 @@ public class AppUserService {
         AppUser existing = userStore.findById(id)
                 .orElseThrow(() -> new NoSuchElementException("user not found: id=" + id));
 
+        String originalUsername = existing.getUsername();
+        String originalRole = existing.getRole();
+        boolean wasEnabledAdmin = isEnabledAdmin(existing);
+
+        String nextUsername = originalUsername;
+        String nextRole = originalRole;
+        Boolean nextEnabled = existing.getEnabled();
+
         if (username != null) {
-            String normalizedUsername = normalizeUsername(username);
-            ensureUsernameNotExists(normalizedUsername, id);
-            existing.setUsername(normalizedUsername);
+            nextUsername = normalizeUsername(username);
+            ensureUsernameNotExists(nextUsername, id);
+        }
+        if (role != null) {
+            nextRole = normalizeRole(role, "USER");
+        }
+        if (enabled != null) {
+            nextEnabled = enabled;
+        }
+
+        if (isSameOperator(originalUsername, operatorUsername) && Boolean.FALSE.equals(nextEnabled)) {
+            throw new IllegalArgumentException("cannot disable currently authenticated user");
+        }
+        boolean willRemainEnabledAdmin = "ADMIN".equalsIgnoreCase(nextRole) && Boolean.TRUE.equals(nextEnabled);
+        if (wasEnabledAdmin && !willRemainEnabledAdmin && userStore.countEnabledAdmins() <= 1) {
+            throw new IllegalArgumentException("cannot disable or demote the last enabled admin user");
+        }
+
+        boolean shouldRevokeSessions = false;
+        if (username != null && !Objects.equals(originalUsername, nextUsername)) {
+            existing.setUsername(nextUsername);
+            shouldRevokeSessions = true;
         }
         if (rawPassword != null) {
             String validatedPassword = validatePassword(rawPassword);
             existing.setPassword(passwordEncoder.encode(validatedPassword));
+            shouldRevokeSessions = true;
         }
-        if (role != null) {
-            existing.setRole(normalizeRole(role, "USER"));
+        if (role != null && !Objects.equals(originalRole, nextRole)) {
+            existing.setRole(nextRole);
+            shouldRevokeSessions = true;
         }
         if (enabled != null) {
-            existing.setEnabled(enabled);
+            existing.setEnabled(nextEnabled);
+            if (Boolean.FALSE.equals(nextEnabled)) {
+                shouldRevokeSessions = true;
+            }
         }
         existing.setUpdatedAt(clock.instant());
 
         try {
             userStore.update(existing);
-            return existing;
         } catch (DuplicateKeyException ex) {
             throw new IllegalArgumentException("username already exists: " + existing.getUsername(), ex);
         }
+
+        if (shouldRevokeSessions && authSessionService != null) {
+            authSessionService.revokeUserSessions(existing.getId(), originalUsername);
+            if (!Objects.equals(originalUsername, existing.getUsername())) {
+                authSessionService.revokeUserSessions(existing.getId(), existing.getUsername());
+            }
+        }
+        return existing;
     }
 
     public boolean delete(Long id) {
+        return delete(id, null);
+    }
+
+    public boolean delete(Long id, String operatorUsername) {
         validateId(id);
-        return userStore.deleteById(id) > 0;
+        Optional<AppUser> existingOpt = userStore.findById(id);
+        if (existingOpt.isEmpty()) {
+            return false;
+        }
+        AppUser existing = existingOpt.get();
+        if (isSameOperator(existing.getUsername(), operatorUsername)) {
+            throw new IllegalArgumentException("cannot delete currently authenticated user");
+        }
+        if (isEnabledAdmin(existing) && userStore.countEnabledAdmins() <= 1) {
+            throw new IllegalArgumentException("cannot delete the last enabled admin user");
+        }
+        boolean deleted = userStore.deleteById(id) > 0;
+        if (deleted && authSessionService != null) {
+            authSessionService.revokeUserSessions(existing.getId(), existing.getUsername());
+        }
+        return deleted;
+    }
+
+    private boolean isEnabledAdmin(AppUser user) {
+        return user != null
+                && "ADMIN".equalsIgnoreCase(user.getRole())
+                && Boolean.TRUE.equals(user.getEnabled());
+    }
+
+    private boolean isSameOperator(String targetUsername, String operatorUsername) {
+        if (targetUsername == null || operatorUsername == null || operatorUsername.isBlank()) {
+            return false;
+        }
+        return targetUsername.equalsIgnoreCase(operatorUsername.trim());
     }
 
     private void validateId(Long id) {

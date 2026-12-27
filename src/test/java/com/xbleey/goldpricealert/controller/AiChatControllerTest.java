@@ -5,6 +5,7 @@ import com.xbleey.goldpricealert.model.AiChatMessage;
 import com.xbleey.goldpricealert.model.AiChatSession;
 import com.xbleey.goldpricealert.service.AiChatException;
 import com.xbleey.goldpricealert.service.AiChatService;
+import com.xbleey.goldpricealert.service.AuthenticatedUser;
 import com.xbleey.goldpricealert.service.DeepSeekChatClient;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
@@ -29,7 +30,7 @@ class AiChatControllerTest {
     @Test
     void chatReturnsJsonResponseWhenStreamDisabled() {
         AiChatService service = mock(AiChatService.class);
-        when(service.chat("admin", null, "hello")).thenReturn(new AiChatService.ChatResponse(
+        when(service.chat(1L, null, "hello")).thenReturn(new AiChatService.ChatResponse(
                 "session-1",
                 "answer",
                 "stop",
@@ -57,7 +58,7 @@ class AiChatControllerTest {
     void chatReturnsSseEmitterWhenStreamEnabled() {
         AiChatService service = mock(AiChatService.class);
         SseEmitter emitter = new SseEmitter();
-        when(service.streamChat("admin", "session-1", "hello")).thenReturn(emitter);
+        when(service.streamChat(1L, "session-1", "hello")).thenReturn(emitter);
         AiChatController controller = new AiChatController(service);
 
         ResponseEntity<?> response = controller.chat(
@@ -68,7 +69,7 @@ class AiChatControllerTest {
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(response.getHeaders().getContentType()).isEqualTo(MediaType.TEXT_EVENT_STREAM);
         assertThat(response.getBody()).isSameAs(emitter);
-        verify(service).streamChat("admin", "session-1", "hello");
+        verify(service).streamChat(1L, "session-1", "hello");
     }
 
     @Test
@@ -88,7 +89,7 @@ class AiChatControllerTest {
     @Test
     void chatMapsServiceValidationError() {
         AiChatService service = mock(AiChatService.class);
-        when(service.chat("admin", null, "")).thenThrow(AiChatException.badRequest("message must not be blank"));
+        when(service.chat(1L, null, "")).thenThrow(AiChatException.badRequest("message must not be blank"));
         AiChatController controller = new AiChatController(service);
 
         ResponseEntity<?> response = controller.chat(
@@ -113,7 +114,7 @@ class AiChatControllerTest {
         session.setUpdatedAt(Instant.parse("2026-04-25T00:01:00Z"));
         page.setRecords(List.of(session));
         page.setTotal(1);
-        when(service.listSessions("admin", 1, 20)).thenReturn(page);
+        when(service.listSessions(1L, 1, 20)).thenReturn(page);
         AiChatController controller = new AiChatController(service);
 
         ResponseEntity<Map<String, Object>> response = controller.listSessions(1, 20, auth());
@@ -123,9 +124,34 @@ class AiChatControllerTest {
     }
 
     @Test
+    void renameAndDeleteSessionWork() {
+        AiChatService service = mock(AiChatService.class);
+        AiChatSession updated = new AiChatSession();
+        updated.setSessionId("session-1");
+        updated.setTitle("Renamed");
+        updated.setCreatedAt(Instant.parse("2026-04-25T00:00:00Z"));
+        updated.setUpdatedAt(Instant.parse("2026-04-25T00:02:00Z"));
+        when(service.renameSession(1L, "session-1", "Renamed")).thenReturn(updated);
+        when(service.deleteSession(1L, "session-1")).thenReturn(true);
+        AiChatController controller = new AiChatController(service);
+
+        ResponseEntity<Map<String, Object>> renameResponse = controller.renameSession(
+                "session-1",
+                new AiChatController.SessionRenameRequest("Renamed"),
+                auth()
+        );
+        assertThat(renameResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(renameResponse.getBody()).containsEntry("status", "updated");
+
+        ResponseEntity<Map<String, Object>> deleteResponse = controller.deleteSession("session-1", auth());
+        assertThat(deleteResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(deleteResponse.getBody()).containsEntry("status", "deleted");
+    }
+
+    @Test
     void listMessagesMapsMissingSession() {
         AiChatService service = mock(AiChatService.class);
-        when(service.listMessages("admin", "missing", 1, 50)).thenThrow(AiChatException.notFound("chat session not found: missing"));
+        when(service.listMessages(1L, "missing", 1, 50)).thenThrow(AiChatException.notFound("chat session not found: missing"));
         AiChatController controller = new AiChatController(service);
 
         ResponseEntity<Map<String, Object>> response = controller.listMessages("missing", 1, 50, auth());
@@ -146,7 +172,7 @@ class AiChatControllerTest {
         message.setCreatedAt(Instant.parse("2026-04-25T00:00:00Z"));
         page.setRecords(List.of(message));
         page.setTotal(1);
-        when(service.listMessages("admin", "session-1", 1, 50)).thenReturn(page);
+        when(service.listMessages(1L, "session-1", 1, 50)).thenReturn(page);
         AiChatController controller = new AiChatController(service);
 
         ResponseEntity<Map<String, Object>> response = controller.listMessages("session-1", 1, 50, auth());
@@ -156,6 +182,10 @@ class AiChatControllerTest {
     }
 
     private Authentication auth() {
-        return UsernamePasswordAuthenticationToken.authenticated("admin", null, List.of());
+        return UsernamePasswordAuthenticationToken.authenticated(
+                new AuthenticatedUser(1L, "admin", "ADMIN"),
+                null,
+                List.of()
+        );
     }
 }

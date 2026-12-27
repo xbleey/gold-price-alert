@@ -1,10 +1,12 @@
 package com.xbleey.goldpricealert.controller;
 
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.jspecify.annotations.Nullable;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -20,6 +22,7 @@ import java.util.Map;
 @RequestMapping("/health")
 public class HealthController {
 
+    private static final Logger log = LoggerFactory.getLogger(HealthController.class);
     private static final int CONNECTION_TIMEOUT_SECONDS = 2;
 
     private final Clock clock;
@@ -72,8 +75,11 @@ public class HealthController {
 
     private boolean checkDatabase(Map<String, Map<String, Object>> checks) {
         if (dataSource == null) {
-            checks.put("database", Map.of("status", "SKIPPED"));
-            return true;
+            checks.put("database", Map.of(
+                    "status", "DOWN",
+                    "message", "Database component is not configured"
+            ));
+            return false;
         }
         try (Connection connection = dataSource.getConnection()) {
             if (connection.isValid(CONNECTION_TIMEOUT_SECONDS)) {
@@ -82,13 +88,14 @@ public class HealthController {
             }
             checks.put("database", Map.of(
                     "status", "DOWN",
-                    "message", "Connection validation returned false"
+                    "message", "Database validation failed"
             ));
             return false;
         } catch (Exception ex) {
+            log.warn("Database readiness check failed", ex);
             checks.put("database", Map.of(
                     "status", "DOWN",
-                    "message", ex.getClass().getSimpleName() + ": " + messageOrDefault(ex.getMessage())
+                    "message", "Database connectivity check failed"
             ));
             return false;
         }
@@ -96,8 +103,11 @@ public class HealthController {
 
     private boolean checkRedis(Map<String, Map<String, Object>> checks) {
         if (redisConnectionFactory == null) {
-            checks.put("redis", Map.of("status", "SKIPPED"));
-            return true;
+            checks.put("redis", Map.of(
+                    "status", "DOWN",
+                    "message", "Redis component is not configured"
+            ));
+            return false;
         }
         try (RedisConnection connection = redisConnectionFactory.getConnection()) {
             String ping = connection.ping();
@@ -107,22 +117,16 @@ public class HealthController {
             }
             checks.put("redis", Map.of(
                     "status", "DOWN",
-                    "message", "Unexpected ping response: " + messageOrDefault(ping)
+                    "message", "Redis ping check failed"
             ));
             return false;
         } catch (Exception ex) {
+            log.warn("Redis readiness check failed", ex);
             checks.put("redis", Map.of(
                     "status", "DOWN",
-                    "message", ex.getClass().getSimpleName() + ": " + messageOrDefault(ex.getMessage())
+                    "message", "Redis connectivity check failed"
             ));
             return false;
         }
-    }
-
-    private String messageOrDefault(String message) {
-        if (message == null || message.isBlank()) {
-            return "-";
-        }
-        return message;
     }
 }

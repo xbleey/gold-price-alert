@@ -1,6 +1,7 @@
 package com.xbleey.goldpricealert.web;
 
 import com.xbleey.goldpricealert.service.AuthSessionService;
+import com.xbleey.goldpricealert.service.AuthenticatedUser;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockFilterChain;
@@ -25,10 +26,11 @@ class BearerTokenAuthenticationFilterTest {
     }
 
     @Test
-    void shouldSetSecurityContextWhenTokenExistsInRedis() throws Exception {
+    void shouldSetSecurityContextAndSessionAttributeWhenTokenExistsInRedis() throws Exception {
         AuthSessionService authSessionService = mock(AuthSessionService.class);
         AuthSessionService.AuthSession session = new AuthSessionService.AuthSession(
                 "token-1",
+                1L,
                 "admin",
                 "ADMIN",
                 Instant.parse("2026-02-18T12:00:00Z"),
@@ -36,16 +38,21 @@ class BearerTokenAuthenticationFilterTest {
         );
         when(authSessionService.getSession("token-1")).thenReturn(Optional.of(session));
         when(authSessionService.toAuthentication(session)).thenReturn(
-                UsernamePasswordAuthenticationToken.authenticated("admin", null, List.of())
+                UsernamePasswordAuthenticationToken.authenticated(
+                        new AuthenticatedUser(1L, "admin", "ADMIN"),
+                        null,
+                        List.of()
+                )
         );
         BearerTokenAuthenticationFilter filter = new BearerTokenAuthenticationFilter(authSessionService);
         MockHttpServletRequest request = new MockHttpServletRequest();
-        request.addHeader("Authorization", "Bearer token-1");
+        request.addHeader("Authorization", "bearer token-1");
         MockHttpServletResponse response = new MockHttpServletResponse();
 
         filter.doFilter(request, response, new MockFilterChain());
 
         assertThat(SecurityContextHolder.getContext().getAuthentication()).isNotNull();
         assertThat(SecurityContextHolder.getContext().getAuthentication().getName()).isEqualTo("admin");
+        assertThat(request.getAttribute(BearerTokenAuthenticationFilter.AUTH_SESSION_ATTR)).isSameAs(session);
     }
 }

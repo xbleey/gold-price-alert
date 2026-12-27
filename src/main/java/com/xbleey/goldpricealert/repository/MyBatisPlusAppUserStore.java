@@ -42,6 +42,21 @@ public class MyBatisPlusAppUserStore implements AppUserStore {
     }
 
     @Override
+    public long count() {
+        Long total = mapper.selectCount(null);
+        return total == null ? 0L : total;
+    }
+
+    @Override
+    public long countEnabledAdmins() {
+        LambdaQueryWrapper<AppUser> wrapper = new LambdaQueryWrapper<>();
+        wrapper.eq(AppUser::getRole, "ADMIN")
+                .eq(AppUser::getEnabled, true);
+        Long total = mapper.selectCount(wrapper);
+        return total == null ? 0L : total;
+    }
+
+    @Override
     public AppUser save(AppUser user) {
         mapper.insert(user);
         return user;

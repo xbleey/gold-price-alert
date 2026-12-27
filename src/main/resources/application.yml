@@ -1,16 +1,16 @@
 spring:
   application:
-    name: gold-price-alert
+    name: gold-price-alert-be
   config:
     import: optional:file:${GOLD_SECRET_CONFIG:/data/profiles/mail-secrets.yml}
   datasource:
-    url: jdbc:mysql://${GOLD_DB_HOST:10.140.0.2}:${GOLD_DB_PORT:3306}/${GOLD_DB_NAME:alert}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+    url: jdbc:mysql://${GOLD_DB_HOST:localhost}:${GOLD_DB_PORT:3306}/${GOLD_DB_NAME:alert}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
     username: ${GOLD_DB_USERNAME:root}
     password: ${GOLD_DB_PASSWORD:}
     driver-class-name: com.mysql.cj.jdbc.Driver
   mail:
-    host: smtp.163.com
-    port: 465
+    host: ${GOLD_MAIL_HOST:smtp.163.com}
+    port: ${GOLD_MAIL_PORT:465}
     username: ${GOLD_MAIL_USERNAME:}
     password: ${GOLD_MAIL_PASSWORD:}
     protocol: smtp
@@ -22,7 +22,7 @@ spring:
       mail.smtp.writetimeout: 5000
   data:
     redis:
-      host: ${GOLD_REDIS_HOST:10.140.0.2}
+      host: ${GOLD_REDIS_HOST:localhost}
       port: ${GOLD_REDIS_PORT:6379}
       password: ${GOLD_REDIS_PASSWORD:}
       database: ${GOLD_REDIS_DATABASE:0}
@@ -36,11 +36,18 @@ server:
   port: 8080
 
 gold:
-  api-url: https://api.gold-api.com/price/XAU/USD
-  fetch-interval: 60s
+  api-url: ${GOLD_API_URL:https://api.gold-api.com/price/XAU/USD}
+  fetch-interval: ${GOLD_FETCH_INTERVAL:60s}
+  max-baseline-lag: ${GOLD_MAX_BASELINE_LAG:15m}
+  api-error-notify-interval: ${GOLD_API_ERROR_NOTIFY_INTERVAL:10m}
+  snapshot-retention-days: ${GOLD_SNAPSHOT_RETENTION_DAYS:90}
   log-dir: ${GOLD_LOG_DIR:/app/logs}
   auth:
     session-ttl: ${GOLD_AUTH_SESSION_TTL:1h}
+    initial-admin-username: ${GOLD_INITIAL_ADMIN_USERNAME:admin}
+    initial-admin-password: ${GOLD_INITIAL_ADMIN_PASSWORD:admin}
+    login-max-failures: ${GOLD_AUTH_LOGIN_MAX_FAILURES:10}
+    login-lock-window: ${GOLD_AUTH_LOGIN_LOCK_WINDOW:5m}
   ai:
     api-url: ${DEEPSEEK_API_URL:https://api.deepseek.com/chat/completions}
     api-key: ${DEEPSEEK_API_KEY:}
@@ -53,19 +60,6 @@ gold:
     recent-snapshot-limit: ${GOLD_AI_RECENT_SNAPSHOT_LIMIT:5}
     max-user-message-length: ${GOLD_AI_MAX_USER_MESSAGE_LENGTH:4000}
   alert:
-    window:
-      levels:
-        INFO_LEVEL: 1m
-        MINOR_LEVEL: 5m
-        MODERATE_LEVEL: 15m
-        MAJOR_LEVEL: 60m
-        CRITICAL_LEVEL: 60m
     mail:
       sender: ${GOLD_MAIL_SENDER:}
       min-level: ${GOLD_MAIL_MIN_LEVEL:MODERATE_LEVEL}
-      cooldowns:
-        INFO_LEVEL: ${GOLD_MAIL_COOLDOWN_INFO:30m}
-        MINOR_LEVEL: ${GOLD_MAIL_COOLDOWN_MINOR:15m}
-        MODERATE_LEVEL: ${GOLD_MAIL_COOLDOWN_MODERATE:10m}
-        MAJOR_LEVEL: ${GOLD_MAIL_COOLDOWN_MAJOR:5m}
-        CRITICAL_LEVEL: ${GOLD_MAIL_COOLDOWN_CRITICAL:0m}

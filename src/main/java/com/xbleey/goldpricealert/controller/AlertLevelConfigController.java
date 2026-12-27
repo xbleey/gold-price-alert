@@ -14,7 +14,6 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.math.BigDecimal;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -47,9 +46,9 @@ public class AlertLevelConfigController {
                     "record", record
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
         } catch (NoSuchElementException ex) {
-            return notFound(ex.getMessage());
+            return ApiResponses.notFound(ex.getMessage());
         }
     }
 
@@ -58,7 +57,7 @@ public class AlertLevelConfigController {
             @RequestBody(required = false) AlertLevelUpsertRequest request
     ) {
         if (request == null) {
-            return badRequest("request body must not be null");
+            return ApiResponses.badRequest("request body must not be null");
         }
         try {
             GoldAlertLevelConfig created = configStore.createLevel(
@@ -72,7 +71,7 @@ public class AlertLevelConfigController {
                     "record", created
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
         }
     }
 
@@ -82,7 +81,7 @@ public class AlertLevelConfigController {
             @RequestBody(required = false) AlertLevelUpdateRequest request
     ) {
         if (request == null) {
-            return badRequest("request body must not be null");
+            return ApiResponses.badRequest("request body must not be null");
         }
         try {
             GoldAlertLevelConfig updated = configStore.updateLevel(
@@ -96,9 +95,9 @@ public class AlertLevelConfigController {
                     "record", updated
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
         } catch (NoSuchElementException ex) {
-            return notFound(ex.getMessage());
+            return ApiResponses.notFound(ex.getMessage());
         }
     }
 
@@ -107,30 +106,15 @@ public class AlertLevelConfigController {
         try {
             boolean deleted = configStore.deleteLevel(levelName);
             if (!deleted) {
-                return notFound("level not found: " + levelName);
+                return ApiResponses.notFound("level not found: " + levelName);
             }
             return ResponseEntity.ok(Map.of(
                     "status", "deleted",
                     "levelName", levelName.toUpperCase()
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
         }
-    }
-
-    private ResponseEntity<Map<String, Object>> badRequest(String message) {
-        return response(HttpStatus.BAD_REQUEST, "bad_request", message);
-    }
-
-    private ResponseEntity<Map<String, Object>> notFound(String message) {
-        return response(HttpStatus.NOT_FOUND, "not_found", message);
-    }
-
-    private ResponseEntity<Map<String, Object>> response(HttpStatus status, String code, String message) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("status", code);
-        body.put("message", message);
-        return ResponseEntity.status(status).body(body);
     }
 
     public record AlertLevelUpsertRequest(

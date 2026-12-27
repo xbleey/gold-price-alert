@@ -6,7 +6,8 @@ import java.util.regex.Pattern;
 
 public final class GoldAlertLevelName {
 
-    private static final Pattern LEVEL_PATTERN = Pattern.compile("^P([1-9][0-9]*)$");
+    public static final int MAX_RANK = 9999;
+    private static final Pattern LEVEL_PATTERN = Pattern.compile("^P([1-9][0-9]{0,3})$");
 
     private GoldAlertLevelName() {
     }
@@ -30,7 +31,7 @@ public final class GoldAlertLevelName {
         String normalized = normalize(levelName);
         Matcher matcher = LEVEL_PATTERN.matcher(normalized == null ? "" : normalized);
         if (!matcher.matches()) {
-            throw new IllegalArgumentException("invalid levelName, expected P<number>: " + levelName);
+            throw new IllegalArgumentException("invalid levelName, expected P1~P" + MAX_RANK + ": " + levelName);
         }
         return Integer.parseInt(matcher.group(1));
     }

@@ -1,15 +1,23 @@
 package com.xbleey.goldpricealert;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.xbleey.goldpricealert.model.GoldApiResponse;
-import org.junit.jupiter.api.Assertions;
+import com.xbleey.goldpricealert.model.GoldPriceSnapshot;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 class GoldApiResponseJsonTest {
 
+    private final ObjectMapper mapper = JsonMapper.builder().build();
+
     @Test
-    void shouldDeserializeGoldApiResponseJson() throws Exception {
+    void shouldDeserializeGoldApiResponseJson() {
         String json = """
                 {
                   "name": "Gold",
@@ -20,14 +28,30 @@ class GoldApiResponseJsonTest {
                 }
                 """;
 
-        ObjectMapper mapper = new ObjectMapper();
-        mapper.registerModule(new JavaTimeModule());
         GoldApiResponse response = mapper.readValue(json, GoldApiResponse.class);
 
-        Assertions.assertEquals("Gold", response.name());
-        Assertions.assertEquals(5095.0, response.price().doubleValue(), 0.0001);
-        Assertions.assertEquals("XAU", response.symbol());
-        Assertions.assertNotNull(response.updatedAt());
-        Assertions.assertEquals("a few seconds ago", response.updatedAtReadable());
+        assertThat(response.name()).isEqualTo("Gold");
+        assertThat(response.price()).isEqualByComparingTo("5095.0");
+        assertThat(response.symbol()).isEqualTo("XAU");
+        assertThat(response.updatedAt()).isEqualTo(Instant.parse("2026-01-30T14:41:02Z"));
+        assertThat(response.updatedAtReadable()).isEqualTo("a few seconds ago");
+    }
+
+    @Test
+    void snapshotJsonDoesNotDuplicateResponseObjectOrExposeId() {
+        Instant now = Instant.parse("2026-01-30T14:41:02Z");
+        GoldPriceSnapshot snapshot = new GoldPriceSnapshot(
+                now,
+                new GoldApiResponse("Gold", new BigDecimal("5095.00"), "XAU/USD", now, "just now")
+        );
+        snapshot.setId(42L);
+
+        JsonNode tree = mapper.readTree(mapper.writeValueAsString(snapshot));
+
+        assertThat(tree.has("id")).isFalse();
+        assertThat(tree.has("response")).isFalse();
+        assertThat(tree.path("price").decimalValue()).isEqualByComparingTo("5095.00");
+        assertThat(tree.path("symbol").asString()).isEqualTo("XAU/USD");
+        assertThat(tree.path("fetchedAt").asString()).isEqualTo("2026-01-30T14:41:02Z");
     }
 }

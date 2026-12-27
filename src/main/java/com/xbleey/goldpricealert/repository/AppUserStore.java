@@ -13,6 +13,10 @@ public interface AppUserStore {
 
     Optional<AppUser> findByUsername(String username);
 
+    long count();
+
+    long countEnabledAdmins();
+
     AppUser save(AppUser user);
 
     int update(AppUser user);

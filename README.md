@@ -1,129 +1,91 @@
-# gold-price-alert
+# gold-price-alert-be
 
-一个基于 Spring Boot 的金价监控小服务，定时从 gold-api.com 拉取最新金价，并按波动幅度触发告警与邮件通知。
+一个基于 Spring Boot 4 + Java 21 的金价监控与 AI 对话服务，定时拉取 `XAU/USD` 实时金价，按波动幅度与固定阈值触发告警邮件，并提供结合行情上下文的 DeepSeek AI 对话能力。
 
 ## 核心流程
-1. 按 `fetch-interval` 拉取最新价格并入库（MySQL，永久存储）。
-2. 对每个告警等级，取“该等级窗口对应时间点”之前的最近快照作为基准价。
-3. 计算涨跌幅（百分比），取绝对值与阈值比较。
-4. 若多个等级同时满足，选择“绝对涨跌幅最大”的等级作为本次告警。
-5. 邮件发送受 `min-level` 与 Redis 中 per-level 冷却时间控制；若等级升级则立即发送。
+1. 在现货黄金交易窗口（周日 22:00 UTC ~ 周五 22:00 UTC，跳过元旦、耶稣受难日、圣诞节）内，按 `gold.fetch-interval` 拉取最新价格；校验 `price > 0` 且仅在价格变化时入库（MySQL，并按 `gold.snapshot-retention-days` 定期清理过期快照）。
+2. 对每个告警等级，取“该等级窗口对应时间点”之前的最近快照作为基准价（同时限制基准价最大陈旧度 `gold.max-baseline-lag`，避免休市/故障恢复后跨天误报）。
+3. 计算涨跌幅（百分比），取绝对值与阈值比较；多个等级同时满足时按“绝对涨跌幅最大、平局取更高等级”选出本次告警并持久化到 `gold_alert_history`（含 `window_minutes`）。
+4. 邮件通过独立异步线程池逐收件人发送，受 `min-level` 与 Redis 中 per-level 冷却时间控制：发送成功后才记录冷却，且同等级冷却优先受保护，跨级升级仅跳过其他等级限制。
+5. 固定价格阈值支持对称上穿（`>=`）与下穿（`<=`）触发，并支持清空/重设阈值时自动取消待发延迟提醒邮件。
 
 ## 健康探针接口
-- `GET /health/live`：存活探针，返回应用进程是否存活（`200` + `status=UP`）。
-- `GET /health/ready`：就绪探针，检查数据库与 Redis 连通性。
-  - 检查通过返回 `200` + `status=UP`。
-  - 任一依赖不可用返回 `503` + `status=DOWN`。
-- `GET /health`：等价于 `GET /health/ready`，方便通用监控直接接入。
+- `GET /health/live`：存活探针，返回 `200` + `status=UP`。
+- `GET /health/ready`：就绪探针，检查数据库与 Redis 连通性（不对外暴露底层异常细节，组件缺失或不可用返回 `503` + `status=DOWN`）。
+- `GET /health`：等价于 `GET /health/ready`。
 
 ## API 认证（Spring Security + Redis 会话）
-- 登录接口：`POST /auth/login`（JSON：`username`、`password`），成功后返回 `accessToken`（Bearer Token）。
-- 当前登录态：`GET /auth/me`（请求头：`Authorization: Bearer <accessToken>`）。
-- 登出接口：`POST /auth/logout`（请求头：`Authorization: Bearer <accessToken>`，幂等；token 失效时也返回 `200`）。
-- 除 `/auth/login`、`/auth/logout`、`/health/**` 外，其余 API 均要求携带 Bearer Token。
-- 登录态持久化到 Redis（key 前缀：`gold:auth:session:`，TTL 由 `gold.auth.session-ttl` 控制）。
-- 用户管理接口 `/users/**` 仅 `ADMIN` 角色可访问。
-- 用户表结构见 `docs/app_user.sql`。
-- 首次启动时若 `app_user` 表中不存在 `admin` 用户，系统会自动创建默认账号：
-  - 用户名：`admin`
-  - 密码：`admin`
+- `POST /auth/login`：JSON（`username`、`password`），支持防爆破失败限流，成功后返回 256-bit `accessToken`（Bearer Token）。
+- `GET /auth/me`：返回当前登录态（请求头：`Authorization: Bearer <accessToken>`，RFC 6750 大小写不敏感）。
+- `POST /auth/logout`：登出并撤销当前 Token（幂等）。
+- 除 `/auth/login`、`/auth/logout`、`/health/**` 外，其余 API 均要求携带 Bearer Token；`/users/**` 仅 `ADMIN` 角色可访问。
+- 用户被禁用、删除、改密、改角色或改用户名时，系统会自动吊销该用户在 Redis 中的全部历史会话。
+- **默认管理员初始化**：仅当 `app_user` 表完全为空时，启动会自动创建初始管理员（默认 `admin/admin`，建议通过环境变量 `GOLD_INITIAL_ADMIN_USERNAME`、`GOLD_INITIAL_ADMIN_PASSWORD` 配置，删除或重命名 `admin` 后重启不会自动重建）。
 
-## 告警等级（GoldAlertLevel）
-告警等级与 cooldown 配置统一持久化在 Redis（key: `gold:alert:levels:config`）。
-- 首次读取若 Redis 无数据，系统会用内置 P1~P5 默认值初始化并写回 Redis。
-- 后续读取只使用 Redis 配置，不再直接使用枚举默认值。
+## 告警等级配置（Redis 持久化）
+告警等级与冷却配置统一持久化在 Redis（key: `gold:alert:levels:config`），不再从 `application.yml` 读取各等级窗口或冷却时间。
+- 首次读取若 Redis 无数据，会用 `GoldAlertLevel` 内置 `P1~P5` 默认值初始化并写回 Redis；若 Redis 读取异常则回退内存缓存/默认值且绝不覆盖 Redis。
+- `P1~P5` 为固定内置等级，允许修改 `window`、`thresholdPercent`、`cooldown`，禁止删除；支持新增/修改/删除 `P6~P9999`。
+- 校验规则：`thresholdPercent` 必须 `> 0` 且 `<= 10`（最多两位小数），`window` 必须为正整数（分钟），`cooldown` 必须为非负整数（分钟）。
 
-| 等级 | 观察窗口 | 触发阈值（绝对涨跌幅） |
-| --- | --- | --- |
-| INFO_LEVEL | 1 分钟 | 0.10% |
-| MINOR_LEVEL | 5 分钟 | 0.30% |
-| MODERATE_LEVEL | 15 分钟 | 0.60% |
-| MAJOR_LEVEL | 60 分钟 | 1.00% |
-| CRITICAL_LEVEL | 60 分钟 | 2.00% |
+| 等级 | 默认观察窗口 | 默认触发阈值（绝对涨跌幅） | 默认冷却时间 |
+| --- | --- | --- | --- |
+| P1 (`INFO_LEVEL`) | 1 分钟 | 0.10% | 30 分钟 |
+| P2 (`MINOR_LEVEL`) | 5 分钟 | 0.30% | 15 分钟 |
+| P3 (`MODERATE_LEVEL`) | 15 分钟 | 0.60% | 10 分钟 |
+| P4 (`MAJOR_LEVEL`) | 60 分钟 | 1.00% | 5 分钟 |
+| P5 (`CRITICAL_LEVEL`) | 60 分钟 | 2.00% | 0 分钟 |
 
-## 告警机制示例（时间线表格）
-假设“当前时间”为 10:15，当前价格 4,888。基于各等级窗口回溯得到如下基准价与涨跌幅：
+接口：
+- `GET /alert/levels` / `GET /alert/levels/{levelName}`
+- `POST /alert/levels` / `PUT /alert/levels/{levelName}` / `DELETE /alert/levels/{levelName}`
+- `GET /alert/list?pageNum=1&pageSize=20&alertLevel=P3&direction=UP`（非法 `alertLevel` 或 `direction` 返回 `400`）
 
-| 时间点（窗口） | 基准价 | 当前价 | 涨跌幅（相对基准价） | 触发等级 |
-| --- | --- | --- | --- | --- |
-| 10:15 | 4,888 | 4,888 | 0.00% | - |
-| 10:14 (1m) | 4,883 | 4,888 | +0.10% | INFO_LEVEL |
-| 10:10 (5m) | 4,870 | 4,888 | +0.37% | MINOR_LEVEL |
-| 10:00 (15m) | 4,858 | 4,888 | +0.62% | MODERATE_LEVEL |
-| 09:15 (60m) | 4,792 | 4,888 | +2.00% | MAJOR_LEVEL |
-| 09:15 (60m) | 4,792 | 4,888 | +2.00% | CRITICAL_LEVEL |
+## 行情、阈值与测试接口
+- `POST /price/fetch`（兼容 `GET /price`）：手动触发一次拉取与评估；失败返回 `503`。
+- `GET /history?length=100`：查询最近快照（`length` 需 `> 0`，最大截断为 `1000`）。
+- `GET /threshold` / `POST /threshold?value=3000`（要求 `value > 0`） / `DELETE /threshold`（清空并取消待发延迟提醒）。
+- `POST /test/email`：基于最近 60 条快照发送测试告警邮件并返回结构化 JSON。
 
-说明：
-- 涨跌幅计算公式：`(当前价 - 基准价) / 基准价 * 100%`，取绝对值与阈值比较。
-- MAJOR_LEVEL 与 CRITICAL_LEVEL 共享 60 分钟窗口，因此示例中基准价与涨跌幅相同。
-- 若多个等级同时满足，系统会选“绝对涨跌幅最大”的等级作为本次告警（此例为 CRITICAL_LEVEL）。
-- 邮件发送还会受每个等级的冷却时间限制；若等级升级则立即发送。
+## AI 对话接口（DeepSeek）
+会话按 `app_user.id`（`user_id`）隔离归属，提示词自动注入近期快照概要、当前阈值与最近告警记录：
+- `POST /ai/chat`：JSON（`sessionId` 可选、`message`、`stream` 可选 `true/false`）。
+  - 流式模式前置完成参数/权限校验，支持客户端断开自动取消上游请求，首轮对话完成后原子事务入库（避免空会话残留）。
+- `GET /ai/chat/sessions?pageNum=1&pageSize=20`：分页查询当前用户的会话列表。
+- `PUT /ai/chat/sessions/{sessionId}`：重命名会话标题（JSON：`title`）。
+- `DELETE /ai/chat/sessions/{sessionId}`：删除会话及关联消息。
+- `GET /ai/chat/sessions/{sessionId}/messages?pageNum=1&pageSize=50`：分页查询会话消息。
 
-## 运行与配置
-核心配置在 `src/main/resources/application.yml`：
+## 邮件收件人与用户管理（MySQL 持久化）
+- 收件人：`GET|POST /mail/recipients`、`GET|PUT|DELETE /mail/recipients/{id}`。
+- 用户管理（仅 `ADMIN`）：`GET|POST /users`、`GET|PUT|DELETE /users/{id}`（密码最少 8 位，禁止删除/禁用自身或最后一个启用中的管理员）。
 
+## 数据库初始化与升级迁移
+- 全新环境建表脚本位于 `docs/*.sql`。
+- 已有旧版本数据库升级请先备份后执行迁移脚本：`docs/migrations/20261227_schema_upgrade.sql`（包含 `ai_chat_session.user_id` 回填与外键切换、`gold_alert_history.window_minutes` 新增、`TIMESTAMP -> DATETIME(6)` 与价格精度统一等）。
+
+## 核心配置（`src/main/resources/application.yml`）
 ```yaml
-spring:
-  datasource:
-    url: jdbc:mysql://${GOLD_DB_HOST:10.140.0.2}:${GOLD_DB_PORT:3306}/${GOLD_DB_NAME:alert}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
-    username: ${GOLD_DB_USERNAME:root}
-    password: ${GOLD_DB_PASSWORD:}
-
-mybatis-plus:
-  configuration:
-    map-underscore-to-camel-case: true
-
 gold:
-  api-url: https://api.gold-api.com/price/XAU
-  fetch-interval: 1m
+  api-url: ${GOLD_API_URL:https://api.gold-api.com/price/XAU/USD}
+  fetch-interval: ${GOLD_FETCH_INTERVAL:60s}
+  max-baseline-lag: ${GOLD_MAX_BASELINE_LAG:15m}
+  api-error-notify-interval: ${GOLD_API_ERROR_NOTIFY_INTERVAL:10m}
+  snapshot-retention-days: ${GOLD_SNAPSHOT_RETENTION_DAYS:90}
   log-dir: ${GOLD_LOG_DIR:/app/logs}
+  auth:
+    session-ttl: ${GOLD_AUTH_SESSION_TTL:1h}
+    initial-admin-username: ${GOLD_INITIAL_ADMIN_USERNAME:admin}
+    initial-admin-password: ${GOLD_INITIAL_ADMIN_PASSWORD:admin}
+    login-max-failures: ${GOLD_AUTH_LOGIN_MAX_FAILURES:10}
+    login-lock-window: ${GOLD_AUTH_LOGIN_LOCK_WINDOW:5m}
   alert:
     mail:
       sender: ${GOLD_MAIL_SENDER:}
-      min-level: ${GOLD_MAIL_MIN_LEVEL:MINOR_LEVEL}
-      cooldowns:
-        INFO_LEVEL: ${GOLD_MAIL_COOLDOWN_INFO:30m}
-        MINOR_LEVEL: ${GOLD_MAIL_COOLDOWN_MINOR:15m}
-        MODERATE_LEVEL: ${GOLD_MAIL_COOLDOWN_MODERATE:10m}
-        MAJOR_LEVEL: ${GOLD_MAIL_COOLDOWN_MAJOR:5m}
-        CRITICAL_LEVEL: ${GOLD_MAIL_COOLDOWN_CRITICAL:0m}
+      min-level: ${GOLD_MAIL_MIN_LEVEL:MODERATE_LEVEL}
 ```
 
-说明：
-- `gold.alert.mail.min-level` 仍用于最低发送等级控制（支持 `MODERATE_LEVEL` 或 `P3` 形式）。
-- 冷却时间改为读取 Redis 的告警等级配置中的 `cooldown` 字段。
-
-## 告警等级配置接口（Redis 持久化）
-- `GET /alert/levels`：查询全部等级配置
-- `GET /alert/levels/{levelName}`：按等级查询（如 `P3`）
-- `POST /alert/levels`：新增等级（仅允许 `P6` 及以上）
-- `PUT /alert/levels/{levelName}`：更新等级（`P1~P5` 与 `P6+` 均可）
-- `DELETE /alert/levels/{levelName}`：删除等级（仅允许 `P6` 及以上）
-
-规则：
-- `P1~P5` 为固定内置等级，不允许删除，也不允许修改等级号/等级名；允许修改 `window`、`thresholdPercent`、`cooldown`。
-- `thresholdPercent` 入参必须在 `0~10` 且最多两位小数（数值按百分比语义存储与计算，例如 `5.25` 即 `5.25%`）。
-- `window` 入参必须为非负整数（分钟）。
-
-## 邮件收件人配置（MySQL 持久化）
-- 表结构见 `docs/gold_mail_recipient.sql`。
-- 接口：
-  - `GET /mail/recipients`：查询全部收件人
-  - `GET /mail/recipients/{id}`：按 id 查询
-  - `POST /mail/recipients`：新增（JSON：`email`、`enabled`）
-  - `PUT /mail/recipients/{id}`：修改（JSON：`email`、`enabled`）
-  - `DELETE /mail/recipients/{id}`：删除
-- 新增和修改时会校验邮箱正则格式，不合法会返回 `400`。
-
-## 用户管理（MySQL 持久化）
-- 接口：
-  - `GET /users`：查询全部用户
-  - `GET /users/{id}`：按 id 查询
-  - `POST /users`：新增用户（JSON：`username`、`password`、`role`、`enabled`）
-  - `PUT /users/{id}`：修改用户（JSON：`username`、`password`、`role`、`enabled`，均可选）
-  - `DELETE /users/{id}`：删除用户
-- 接口响应不会返回密码字段。
-
-## 运行方式
-- 直接运行 Spring Boot 应用即可（默认端口 8080）。
-- 定时任务会自动按 `fetch-interval` 拉取并评估告警。
+## 构建与运行
+- 运行测试：`mvn test`
+- 打包：`mvn clean package`（产出固定文件名 `target/gold-price-alert-be.jar`）
+- 容器构建：`docker build -t gold-price-alert-be .`（非 root 用户运行，内置 `/health/live` 健康检查）

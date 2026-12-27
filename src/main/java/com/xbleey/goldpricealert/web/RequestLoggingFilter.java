@@ -17,9 +17,12 @@ import java.io.IOException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Component
@@ -28,6 +31,26 @@ public class RequestLoggingFilter extends OncePerRequestFilter {
 
     private static final Logger log = LoggerFactory.getLogger(RequestLoggingFilter.class);
     private static final int MAX_BODY_LENGTH = 2048;
+    private static final String REDACTED = "[REDACTED]";
+    private static final Set<String> SENSITIVE_PARAM_NAMES = Set.of(
+            "password",
+            "passwd",
+            "pwd",
+            "token",
+            "accesstoken",
+            "apikey",
+            "api_key",
+            "secret",
+            "authorization"
+    );
+    private static final Pattern SENSITIVE_JSON_FIELD_PATTERN = Pattern.compile(
+            "(\"(?:password|passwd|pwd|token|accessToken|apiKey|api_key|secret|authorization)\"\\s*:\\s*)(\"(?:\\\\.|[^\"\\\\])*\"|null|true|false|-?\\d+(?:\\.\\d+)?)",
+            Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern SENSITIVE_KV_PATTERN = Pattern.compile(
+            "((?:^|[&\\s])(?:password|passwd|pwd|token|accessToken|apiKey|api_key|secret|authorization)=)([^&\\s]*)",
+            Pattern.CASE_INSENSITIVE
+    );
 
     @Override
     protected void doFilterInternal(HttpServletRequest request,
@@ -36,18 +59,20 @@ public class RequestLoggingFilter extends OncePerRequestFilter {
         ContentCachingRequestWrapper wrappedRequest = wrapRequest(request);
         String method = wrappedRequest.getMethod();
         String path = wrappedRequest.getRequestURI();
-        String query = Optional.ofNullable(wrappedRequest.getQueryString()).orElse("-");
-        String params = formatParams(wrappedRequest.getParameterMap());
+        String query = sanitizeQuery(wrappedRequest.getQueryString());
         long startNanos = System.nanoTime();
 
-        log.info("Request start: method={} path={} query={} params={}", method, path, query, params);
+        log.info("Request start: method={} path={} query={}", method, path, query);
         try {
             filterChain.doFilter(wrappedRequest, response);
         } finally {
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
-            String body = resolveBody(wrappedRequest);
-            log.info("Request end: method={} path={} durationMs={} params={} body={}",
-                    method, path, durationMs, params, body);
+            int status = response.getStatus();
+            boolean asyncStarted = wrappedRequest.isAsyncStarted();
+            String params = formatParams(wrappedRequest);
+            String body = resolveBody(wrappedRequest, path);
+            log.info("Request end: method={} path={} status={} async={} durationMs={} params={} body={}",
+                    method, path, status, asyncStarted, durationMs, params, body);
         }
     }
 
@@ -58,19 +83,63 @@ public class RequestLoggingFilter extends OncePerRequestFilter {
         return new ContentCachingRequestWrapper(request, MAX_BODY_LENGTH);
     }
 
-    private static String formatParams(Map<String, String[]> params) {
+    static String sanitizeQuery(String query) {
+        if (query == null || query.isBlank()) {
+            return "-";
+        }
+        return SENSITIVE_KV_PATTERN.matcher(query).replaceAll("$1" + REDACTED);
+    }
+
+    static String sanitizeBody(String payload) {
+        if (payload == null || payload.isBlank()) {
+            return "-";
+        }
+        String masked = SENSITIVE_JSON_FIELD_PATTERN.matcher(payload).replaceAll("$1\"" + REDACTED + "\"");
+        masked = SENSITIVE_KV_PATTERN.matcher(masked).replaceAll("$1" + REDACTED);
+        return masked;
+    }
+
+    static boolean isSensitiveBodyPath(String path) {
+        if (path == null) {
+            return false;
+        }
+        return path.equals("/auth/login")
+                || path.equals("/auth/logout")
+                || path.equals("/users")
+                || path.startsWith("/users/")
+                || path.equals("/ai/chat");
+    }
+
+    private static String formatParams(HttpServletRequest request) {
+        Map<String, String[]> params = request.getParameterMap();
         if (params == null || params.isEmpty()) {
             return "-";
         }
         return params.entrySet().stream()
                 .sorted(Map.Entry.comparingByKey())
-                .map(entry -> entry.getKey() + "=" + Arrays.toString(entry.getValue()))
+                .map(entry -> {
+                    String key = entry.getKey();
+                    if (isSensitiveParamName(key)) {
+                        return key + "=[" + REDACTED + "]";
+                    }
+                    return key + "=" + Arrays.toString(entry.getValue());
+                })
                 .collect(Collectors.joining(", "));
     }
 
-    private static String resolveBody(ContentCachingRequestWrapper request) {
+    private static boolean isSensitiveParamName(String key) {
+        if (key == null) {
+            return false;
+        }
+        return SENSITIVE_PARAM_NAMES.contains(key.trim().toLowerCase(Locale.ROOT));
+    }
+
+    private static String resolveBody(ContentCachingRequestWrapper request, String path) {
         if (!isBodyLoggable(request)) {
             return "-";
+        }
+        if (isSensitiveBodyPath(path)) {
+            return REDACTED;
         }
         byte[] content = request.getContentAsByteArray();
         if (content.length == 0) {
@@ -79,7 +148,7 @@ public class RequestLoggingFilter extends OncePerRequestFilter {
         int length = Math.min(content.length, MAX_BODY_LENGTH);
         Charset charset = resolveCharset(request);
         String payload = new String(content, 0, length, charset);
-        payload = payload.replaceAll("\\s+", " ").trim();
+        payload = sanitizeBody(payload.replaceAll("\\s+", " ").trim());
         if (content.length > MAX_BODY_LENGTH) {
             payload = payload + "...(" + content.length + " bytes)";
         }

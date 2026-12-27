@@ -4,6 +4,7 @@ import com.xbleey.goldpricealert.model.AppUser;
 import com.xbleey.goldpricealert.service.AppUserService;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -14,7 +15,6 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Instant;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -49,9 +49,9 @@ public class UserController {
                     "record", record
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
         } catch (NoSuchElementException ex) {
-            return notFound(ex.getMessage());
+            return ApiResponses.notFound(ex.getMessage());
         }
     }
 
@@ -60,7 +60,7 @@ public class UserController {
             @RequestBody(required = false) UserUpsertRequest request
     ) {
         if (request == null) {
-            return badRequest("request body must not be null");
+            return ApiResponses.badRequest("request body must not be null");
         }
         try {
             AppUser created = userService.create(
@@ -74,50 +74,57 @@ public class UserController {
                     "record", toResponse(created)
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
         }
     }
 
     @PutMapping("/{id}")
     public ResponseEntity<Map<String, Object>> updateUser(
             @PathVariable("id") Long id,
-            @RequestBody(required = false) UserUpsertRequest request
+            @RequestBody(required = false) UserUpsertRequest request,
+            Authentication authentication
     ) {
         if (request == null) {
-            return badRequest("request body must not be null");
+            return ApiResponses.badRequest("request body must not be null");
         }
         try {
+            String operator = authentication == null ? null : authentication.getName();
             AppUser updated = userService.update(
                     id,
                     request.username(),
                     request.password(),
                     request.role(),
-                    request.enabled()
+                    request.enabled(),
+                    operator
             );
             return ResponseEntity.ok(Map.of(
                     "status", "updated",
                     "record", toResponse(updated)
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
         } catch (NoSuchElementException ex) {
-            return notFound(ex.getMessage());
+            return ApiResponses.notFound(ex.getMessage());
         }
     }
 
     @DeleteMapping("/{id}")
-    public ResponseEntity<Map<String, Object>> deleteUser(@PathVariable("id") Long id) {
+    public ResponseEntity<Map<String, Object>> deleteUser(
+            @PathVariable("id") Long id,
+            Authentication authentication
+    ) {
         try {
-            boolean deleted = userService.delete(id);
+            String operator = authentication == null ? null : authentication.getName();
+            boolean deleted = userService.delete(id, operator);
             if (!deleted) {
-                return notFound("user not found: id=" + id);
+                return ApiResponses.notFound("user not found: id=" + id);
             }
             return ResponseEntity.ok(Map.of(
                     "status", "deleted",
                     "id", id
             ));
         } catch (IllegalArgumentException ex) {
-            return badRequest(ex.getMessage());
+            return ApiResponses.badRequest(ex.getMessage());
         }
     }
 
@@ -130,21 +137,6 @@ public class UserController {
                 user.getCreatedAt(),
                 user.getUpdatedAt()
         );
-    }
-
-    private ResponseEntity<Map<String, Object>> badRequest(String message) {
-        return response(HttpStatus.BAD_REQUEST, "bad_request", message);
-    }
-
-    private ResponseEntity<Map<String, Object>> notFound(String message) {
-        return response(HttpStatus.NOT_FOUND, "not_found", message);
-    }
-
-    private ResponseEntity<Map<String, Object>> response(HttpStatus status, String code, String message) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("status", code);
-        body.put("message", message);
-        return ResponseEntity.status(status).body(body);
     }
 
     public record UserUpsertRequest(

@@ -40,9 +40,6 @@ public class GoldPriceSnapshot {
     @TableField("updated_at_readable")
     private String updatedAtReadable;
 
-    @TableField(exist = false)
-    private GoldApiResponse response;
-
     public GoldPriceSnapshot(Instant fetchedAt, GoldApiResponse response) {
         this.fetchedAt = fetchedAt;
         setResponse(response);
@@ -62,12 +59,13 @@ public class GoldPriceSnapshot {
         );
     }
 
+    @JsonIgnore
     public GoldApiResponse getResponse() {
         return response();
     }
 
+    @JsonIgnore
     public void setResponse(GoldApiResponse response) {
-        this.response = response;
         if (response == null) {
             this.name = null;
             this.price = null;
@@ -84,6 +82,6 @@ public class GoldPriceSnapshot {
     }
 
     public BigDecimal price() {
-        return price == null ? BigDecimal.ZERO : price;
+        return price;
     }
 }

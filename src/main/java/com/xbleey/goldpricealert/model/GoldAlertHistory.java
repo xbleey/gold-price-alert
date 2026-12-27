@@ -24,6 +24,9 @@ public class GoldAlertHistory {
     @TableField("alert_level")
     private String alertLevel;
 
+    @TableField("window_minutes")
+    private Integer windowMinutes;
+
     @TableField("alert_time_utc")
     private Instant alertTimeUtc;
 

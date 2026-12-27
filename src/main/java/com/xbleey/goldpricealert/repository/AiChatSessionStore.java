@@ -11,7 +11,9 @@ public interface AiChatSessionStore {
 
     int update(AiChatSession session);
 
-    Optional<AiChatSession> findBySessionIdAndUsername(String sessionId, String username);
+    Optional<AiChatSession> findBySessionIdAndUserId(String sessionId, Long userId);
 
-    Page<AiChatSession> findByUsername(String username, long pageNum, long pageSize);
+    Page<AiChatSession> findByUserId(Long userId, long pageNum, long pageSize);
+
+    int deleteBySessionIdAndUserId(String sessionId, Long userId);
 }

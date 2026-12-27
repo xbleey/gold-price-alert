@@ -14,6 +14,10 @@ public interface GoldPriceSnapshotStore {
 
     int deleteById(Long id);
 
+    default int deleteOlderThan(Instant cutoff) {
+        return 0;
+    }
+
     Optional<GoldPriceSnapshot> findSnapshotAtOrBefore(Instant target);
 
     List<GoldPriceSnapshot> findAllAsc();

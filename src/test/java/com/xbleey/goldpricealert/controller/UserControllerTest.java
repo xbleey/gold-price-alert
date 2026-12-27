@@ -5,6 +5,8 @@ import com.xbleey.goldpricealert.service.AppUserService;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.Authentication;
 
 import java.time.Instant;
 import java.util.List;
@@ -50,25 +52,26 @@ class UserControllerTest {
         created.setEnabled(true);
         created.setCreatedAt(Instant.parse("2026-02-17T12:00:00Z"));
         created.setUpdatedAt(Instant.parse("2026-02-17T12:00:00Z"));
-        when(userService.create("user", "pwd123", "USER", true)).thenReturn(created);
+        when(userService.create("user", "password123", "USER", true)).thenReturn(created);
         UserController controller = new UserController(userService);
 
         ResponseEntity<Map<String, Object>> response = controller.createUser(
-                new UserController.UserUpsertRequest("user", "pwd123", "USER", true)
+                new UserController.UserUpsertRequest("user", "password123", "USER", true)
         );
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
         assertThat(response.getBody()).containsEntry("status", "created");
-        verify(userService).create("user", "pwd123", "USER", true);
+        verify(userService).create("user", "password123", "USER", true);
     }
 
     @Test
     void deleteUserReturnsNotFoundWhenMissing() {
         AppUserService userService = mock(AppUserService.class);
-        when(userService.delete(3L)).thenReturn(false);
+        when(userService.delete(3L, "admin")).thenReturn(false);
         UserController controller = new UserController(userService);
+        Authentication auth = UsernamePasswordAuthenticationToken.authenticated("admin", null, List.of());
 
-        ResponseEntity<Map<String, Object>> response = controller.deleteUser(3L);
+        ResponseEntity<Map<String, Object>> response = controller.deleteUser(3L, auth);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
         assertThat(response.getBody()).containsEntry("status", "not_found");
